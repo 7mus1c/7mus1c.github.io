@@ -12673,510 +12673,506 @@ SSE 连接断开
 >
 > 状态事件、Step 事件和 Tool 事件共享同一个 Run 级别的 seq，从而保证历史查询、SSE 推送和前端时间线能够还原完整的执行顺序。
 
-### 10.4 SSE 协议与服务端事件流
+### 10.4 Tool 执行事件
 
-#### 10.4.1 什么是 SSE？
+#### 10.4.1 为什么需要 Tool 执行事件？
 
-SSE（Server-Sent Events，服务器发送事件）是一种基于 HTTP 的服务器单向推送机制。
+在企业级 Agent 系统中，仅记录 Step 的开始和结束是不够的。
 
-客户端首先向服务器发起 HTTP 请求，服务器建立持续响应连接，并通过这个连接不断向客户端发送事件。
-
-在我们的 Agent 项目中，SSE 用于将后台 AgentRun 的状态变化实时推送到前端。
-
-例如：
-
-- Run 从 `queued` 变为 `running`。
-- Run 从 `running` 变为 `completed`。
-- Run 从 `running` 变为 `failed`。
-- Run 被用户取消，变为 `cancelled`。
-
-**SSE 的核心特点：**
-
-- 基于 HTTP。
-- 服务器向客户端单向推送。
-- 一个连接可以持续传输多个事件。
-- 支持通过事件 ID 恢复连接。
-- 不需要客户端不断轮询服务器。
-
-#### 10.4.2 SSE 与普通 HTTP 请求的区别
-
-普通 HTTP 请求通常采用一次请求、一次响应的模式。
-
-例如：
+例如，售后工单 Agent 执行一次查询物流任务：
 
 ```text
-客户端                         服务端
-  |                              |
-  |------ GET /api/users ------->|
-  |                              |
-  |<----- 返回 JSON -------------|
-  |                              |
-  |          请求结束             |
+Run
+ └── Step: 查询物流
+      ├── Tool: get_ticket_tool
+      └── Tool: get_logistics_tool
 ```
 
-SSE 则不同：
+如果系统只记录 Step 事件，我们只能知道：
 
-```text
-客户端                         服务端
-  |                              |
-  |------ GET /events ---------->|
-  |                              |
-  |<----- event 1 ---------------|
-  |                              |
-  |<----- event 2 ---------------|
-  |                              |
-  |<----- event 3 ---------------|
-  |                              |
-  |       连接持续保持             |
-```
+- 查询物流步骤开始了。
+- 查询物流步骤结束了。
 
-两者的主要区别：
+但我们不知道：
 
-| 对比项       | 普通 HTTP            | SSE                      |
-| ------------ | -------------------- | ------------------------ |
-| 通信方式     | 请求-响应            | 服务端持续推送           |
-| 响应次数     | 通常一次             | 可以持续发送多个事件     |
-| 连接生命周期 | 通常请求结束后关闭   | 可以长期保持             |
-| 方向         | 请求与响应           | 服务器向客户端单向推送   |
-| 典型用途     | 查询、创建、修改数据 | 实时状态、通知、进度更新 |
+- 实际调用了哪些工具。
+- 每个工具什么时候开始和结束。
+- 工具是否正常执行。
+- 工具返回的业务结果是否成功。
+- 一个 Step 内部是否调用了多个工具。
+- 同名工具是否被并发调用。
 
-在我们的项目中：
+因此，需要在 RunEvent 体系中增加 Tool 执行事件。
 
-- REST API 负责创建 Run、取消 Run、重试 Run、查询历史事件。
-- SSE 负责实时接收 RunEvent。
+#### 10.4.2 Step 与 Tool 的职责区别
 
-两者职责不同，不能互相替代。
+Step 和 Tool 属于不同的执行层级。
 
-#### 10.4.3 SSE 的基本消息格式
+| 对比     | Step                  | Tool                        |
+| -------- | --------------------- | --------------------------- |
+| 含义     | Agent 的执行步骤      | 具体工具调用                |
+| 关注点   | Agent 在做什么        | Agent 调用了什么            |
+| 标识     | step_id               | tool_id                     |
+| 名称     | step_name             | tool_name                   |
+| 生命周期 | Step 开始、完成、失败 | Tool 开始、完成、失败       |
+| 数量关系 | 一个 Run 有多个 Step  | 一个 Step 可以调用多个 Tool |
 
-SSE 使用特定的文本格式传输事件。
+需要注意：实际 LangGraph 中，Tool 可能通过独立的 ToolNode 执行，也可能由自定义节点调用，不能仅凭业务流程图假设所有 Tool 都属于同一个节点。
 
-例如：
+#### 10.4.3 Tool 事件的生命周期
 
-```text
-id: 12
-event: status_changed
-data: {"run_id":"run-001","status":"running","attempt":1}
-```
+第一版设计三个事件：
 
-一次 SSE 事件由若干字段组成，最后必须使用一个空行结束。
+| event_type     | 含义                   |
+| -------------- | ---------------------- |
+| tool_started   | 工具开始执行           |
+| tool_completed | 工具正常返回           |
+| tool_failed    | 工具执行过程中发生异常 |
 
-常见字段：
-
-| 字段    | 作用                             |
-| ------- | -------------------------------- |
-| `id`    | 当前事件的 ID                    |
-| `event` | 事件类型                         |
-| `data`  | 事件携带的数据                   |
-| `retry` | 建议客户端重新连接前等待的毫秒数 |
-
-我们的项目主要使用前三个字段。
-
-##### 10.4.3.1 id：事件标识
-
-`id` 用来标识一条 SSE 事件。
-
-在我们的项目中：
-
-```text
-id: 12
-```
-
-对应 RunEvent 的 `seq`。
-
-例如：
-
-| run_id  |  seq | status    |
-| ------- | ---: | --------- |
-| run-001 |    1 | queued    |
-| run-001 |    2 | running   |
-| run-001 |    3 | completed |
-
-因此，发送第三条事件时：
-
-```text
-id: 3
-```
-
-客户端可以通过事件 ID 记录自己已经接收到了哪条事件。
-
-当连接断开并重新建立时，就可以利用这个 ID 恢复事件流。
-
-##### 10.4.3.2 event：事件类型
-
-`event` 表示当前 SSE 消息的事件类型。
-
-例如：
-
-```text
-event: status_changed
-```
-
-对应项目 RunEvent 中的：
-
-```python
-event_type = "status_changed"
-```
-
-需要区分：
-
-- `event`：SSE 协议层的事件类型。
-- `status`：AgentRun 的业务状态。
-- `event_type`：数据库中保存的事件类型。
-
-三者在当前项目中存在对应关系，但不是同一个概念。
-
-##### 10.4.3.3 data：事件数据
-
-`data` 用于携带事件内容。
-
-例如：
-
-```text
-data: {"run_id":"run-001","status":"running","attempt":1}
-```
-
-SSE 协议本身不要求 `data` 必须是 JSON。
-
-它只是文本数据。
-
-但我们的项目选择使用 JSON 字符串传输，方便前端解析为 TypeScript 对象。
-
-例如：
-
-```typescript
-interface RunEventPayload {
-  run_id: string
-  seq: number
-  event_type: 'status_changed'
-  status: 'queued' | 'running' | 'completed' | 'failed' | 'cancelled'
-  attempt: number
-  error: string | null
-  created_at: string
-}
-```
-
-前端收到 `data` 后，需要进行 JSON 解析和运行时数据校验，不能直接假设服务器传来的内容一定合法。
-
-##### 10.4.3.4 空行：事件结束标志
-
-SSE 使用空行表示一条事件结束。
-
-例如：
-
-```text
-id: 12
-event: status_changed
-data: {"status":"running"}
-
-id: 13
-event: status_changed
-data: {"status":"completed"}
-```
-
-第一条事件的最后一个空行表示事件 12 结束。
-
-第二条事件的最后一个空行表示事件 13 结束。
-
-注意：
-
-**一个普通换行不代表一条 SSE 事件结束，空行才是事件结束标志。**
-
-这是编写 SSE Parser 时必须正确处理的协议规则。
-
-#### 10.4.4 SSE 的 HTTP 响应头
-
-SSE 服务端需要返回正确的 HTTP 响应头。
-
-常见配置：
-
-```http
-Content-Type: text/event-stream
-Cache-Control: no-cache
-```
-
-主要作用：
-
-| 响应头                            | 作用                             |
-| --------------------------------- | -------------------------------- |
-| `Content-Type: text/event-stream` | 告诉客户端响应内容是 SSE 事件流  |
-| `Cache-Control: no-cache`         | 避免客户端或中间缓存使用过期响应 |
-
-HTTP/1.1 中经常可以看到：
-
-```http
-Connection: keep-alive
-```
-
-它用于表达连接保持的意图。
-
-但需要注意，HTTP/2 不允许使用 `Connection` 这种逐跳连接头，因此不能把它当作所有 HTTP 协议版本都必须设置的响应头。
-
-#### 10.4.5 FastAPI 如何实现 SSE？
-
-在 FastAPI 中，可以使用 `StreamingResponse` 返回持续响应。
-
-基本示例：
-
-```python
-import asyncio
-import json
-
-from fastapi.responses import StreamingResponse
-
-
-async def event_generator():
-    for seq in range(1, 4):
-        payload = {
-            "run_id": "run-001",
-            "seq": seq,
-            "status": "running",
-        }
-
-        yield f"id: {seq}\n"
-        yield "event: status_changed\n"
-        yield f"data: {json.dumps(payload)}\n\n"
-
-        await asyncio.sleep(1)
-
-
-async def stream_events():
-    return StreamingResponse(
-        event_generator(),
-        media_type="text/event-stream",
-        headers={
-            "Cache-Control": "no-cache",
-        },
-    )
-```
-
-这里有两个重要概念：
-
-**1. StreamingResponse**
-
-它负责将异步生成器产生的内容持续写入 HTTP 响应。
-
-**2. async generator**
-
-异步生成器通过 `yield` 持续产生数据，而不是一次性构造完整响应。
-
-需要注意：
-
-`yield` 表示应用层产生了一段数据，不代表数据一定会立刻到达客户端。数据仍可能经过 ASGI Server、操作系统和网络缓冲。
-
-因此，不能把每次 `yield` 都理解为一次绝对即时的网络发送。
-
-#### 10.4.6 项目中的 SSE 服务端执行流程
-
-在我们的企业级 Agent 项目中，SSE 不只是简单地向客户端发送字符串。
-
-它需要完成认证、权限校验、历史补发、实时监听和资源清理。
-
-整体流程：
+典型生命周期：
 
 ```mermaid
 flowchart TD
-    A["前端发起 SSE 请求"] --> B["服务端验证身份"]
-    B --> C["检查 Run 所属关系和访问权限"]
-    C --> D["确定恢复游标 Last-Event-ID"]
-    D --> E["查询数据库中的历史增量事件"]
-    E --> F["将 RunEvent 转换为 SSE 消息"]
-    F --> G["持续监听新的 RunEvent"]
-    G --> H{"是否有新事件？"}
-    H -->|有| I["发送 SSE 事件"]
-    I --> G
-    H -->|没有| J["等待或发送心跳"]
-    J --> G
-    G --> K{"Run 删除或连接取消？"}
-    K -->|是| L["结束事件流并释放资源"]
-    K -->|否| H
+    A[Tool 调用开始] --> B[tool_started]
+    B --> C{执行结果}
+    C -->|正常返回| D[tool_completed]
+    C -->|抛出异常| E[tool_failed]
 ```
 
-核心步骤：
+这里有一个重要区别：
 
-1. 前端建立 SSE 请求。
-2. 后端验证 JWT 身份。
-3. 检查当前用户是否有权访问目标 Run。
-4. 根据恢复游标确定需要补发哪些事件。
-5. 从数据库查询尚未接收的 RunEvent。
-6. 将数据库事件转换为 SSE 格式。
-7. 持续检查数据库中的新事件。
-8. 没有新事件时，适时发送心跳。
-9. Run 被删除或客户端取消连接时，结束生成器并释放资源。
+`tool_completed` 表示工具正常返回，不代表业务操作一定成功。
 
-这里有一个非常重要的架构原则：
+例如：
 
-**数据库中的 RunEvent 才是事件历史的事实来源，SSE 只是把这些事件传输给前端的通道。**
+```json
+{
+  "success": false,
+  "error": "工单不存在"
+}
+```
 
-不能把 SSE 连接本身当作事件存储。
+工具正常返回了一个业务失败结果，因此仍然属于 `tool_completed`。
 
-#### 10.4.7 SSE 心跳机制
+#### 10.4.4 Tool 执行结果与业务结果
 
-如果一段时间内没有新的 RunEvent，服务器可能长时间没有发送数据。
+必须区分两个维度。
 
-某些代理服务器或网络设备可能因此关闭空闲连接。
+**执行结果：**
 
-为了解决这个问题，SSE 可以发送心跳。
+工具代码是否正常执行并返回。
+
+**业务结果：**
+
+工具所请求的业务操作是否成功。
+
+例如：
+
+| 情况                         | 事件           | success |
+| ---------------------------- | -------------- | ------- |
+| 查询成功                     | tool_completed | true    |
+| 工单不存在                   | tool_completed | false   |
+| 工具正常返回但未提供业务结果 | tool_completed | null    |
+| Python 执行异常              | tool_failed    | null    |
+
+不能简单地把 `success=false` 转换为 `tool_failed`。
+
+同样，`tool_failed` 也不意味着整个 Run 必然失败。Agent 或 ToolNode 可能捕获异常并继续执行。
+
+#### 10.4.5 Tool 执行标识与 tool_call_id
+
+一个 Run 可能多次调用同一个工具。
 
 例如：
 
 ```text
-: heartbeat
+Run A
+ ├── get_ticket_tool
+ ├── get_ticket_tool
+ └── get_ticket_tool
 ```
 
-以冒号开头的内容属于 SSE 注释。
+因此不能只通过 `tool_name` 关联开始和结束事件。
 
-客户端会忽略它，不会将其当作业务事件分发。
+本项目使用 Tool Runnable 的 `run_id` 作为 `tool_id`。
 
-在我们的项目中：
+需要区分三个概念：
 
-- 心跳不创建 RunEvent。
-- 心跳不改变 AgentRun 状态。
-- 心跳不增加 `seq`。
-- 心跳不进入前端业务时间线。
-- 心跳只用于维持连接活跃。
+| 标识                 | 含义                      |
+| -------------------- | ------------------------- |
+| Step Runnable run_id | 某个 Graph 节点的执行标识 |
+| Tool Runnable run_id | 某次工具执行的标识        |
+| tool_call_id         | 模型生成的工具调用标识    |
 
-因此，心跳与真正的业务事件必须严格区分。
+它们不是同一个概念。
 
-#### 10.4.8 Last-Event-ID 与断线恢复
+本项目第一版采用 Tool Runnable `run_id`，因为它可以直接关联 LangChain 事件流中的开始和结束事件。
 
-SSE 支持通过事件 ID 恢复事件流。
+#### 10.4.6 LangGraph Tool 事件的实际结构
+
+本项目使用：
+
+```python
+graph.astream_events(
+    inputs,
+    version="v2",
+)
+```
+
+通过探针实际验证了 LangGraph 1.2.24 环境中的 Tool 事件。
+
+主要事件：
+
+```text
+on_tool_start
+on_tool_end
+on_tool_error
+```
+
+关键字段：
+
+| 字段                    | 含义               |
+| ----------------------- | ------------------ |
+| event                   | 事件类型           |
+| name                    | Tool 名称          |
+| run_id                  | 当前 Tool 执行标识 |
+| metadata.langgraph_node | 所属 Graph 节点    |
+| data.input              | 工具输入           |
+| data.output             | 工具输出           |
+
+实际探针验证：
+
+- start 和 end/error 的 `run_id` 相同。
+- `run_id` 是合法 UUID。
+- 同名 Tool 并发调用时，`run_id` 不同。
+- 并发执行不保证开始和结束事件严格交替。
+- `on_tool_end` 的 `data.output` 是 ToolMessage 对象。
+- ToolMessage 的 `content` 可能是 JSON 字符串。
+- 业务失败仍可能产生 `on_tool_end`。
+- 真正的 Python 异常会产生 `on_tool_error`，随后事件流可能直接抛出异常。
+
+这些结论来自实际探针，而不是仅凭文档推测。
+
+#### 10.4.7 如何过滤真正的业务 Tool 事件？
+
+不能记录所有 `on_tool_*` 事件。
+
+因为 LangChain 内部可能存在其他 Runnable，也可能产生类似事件。
+
+本项目采用三个过滤条件：
+
+1. 事件类型必须是 `on_tool_start`、`on_tool_end` 或 `on_tool_error`。
+2. Tool 名称必须属于业务工具白名单。
+3. `metadata.langgraph_node` 必须是 `tools`。
+
+业务工具白名单动态生成：
+
+```python
+BUSINESS_TOOL_NAMES = frozenset(
+    tool.name for tool in TICKET_TOOLS
+)
+```
+
+这样新增业务工具时，不需要手动维护第二份工具名称列表。
+
+三个条件共同保证只记录当前业务 Agent 的 Tool 执行事件。
+
+#### 10.4.8 Tool 业务结果解析
+
+`on_tool_end` 的输出可能是 ToolMessage。
+
+不能直接将整个对象转换成字符串并判断成功与否。
+
+本项目从 ToolMessage 的 `content` 中解析 JSON，再读取 `success`。
+
+示意：
+
+```python
+{
+    "success": True,
+    "ticket_id": "..."
+}
+```
+
+结果映射：
+
+```text
+success=True
+    → tool_completed(success=True)
+
+success=False
+    → tool_completed(success=False)
+
+没有合法的 success
+    → tool_completed(success=None)
+```
+
+如果业务工具正常返回，只是没有提供标准业务结果，不应伪造执行异常。
+
+对于真正的 `on_tool_error`，记录 `tool_failed`。
+
+#### 10.4.9 RunEvent 统一事件模型
+
+本项目没有创建独立的 ToolEvent 表。
+
+而是继续复用 RunEvent。
+
+这样可以让：
+
+- Run 状态事件。
+- Step 执行事件。
+- Tool 执行事件。
+
+共享一套事件序列和持久化机制。
+
+新增字段：
+
+| 字段       | 类型          | 含义          |
+| ---------- | ------------- | ------------- |
+| tool_id    | UUID，可空    | Tool 执行标识 |
+| tool_name  | String，可空  | 工具名称      |
+| success    | Boolean，可空 | 业务执行结果  |
+| error_type | String，可空  | 异常类型      |
+| error      | 原有字段      | 安全错误描述  |
+
+新增事件类型：
+
+```python
+TOOL_STARTED = "tool_started"
+TOOL_COMPLETED = "tool_completed"
+TOOL_FAILED = "tool_failed"
+```
+
+第一版不保存完整 Tool 输入和输出，避免敏感数据泄漏以及事件数据量过大。
+
+同时，数据库 CHECK 约束和 Python 层校验共同保证事件结构合法。
+
+特别注意：
+
+```python
+if success is not None and type(success) is not bool:
+    raise ValueError(
+        "success 只允许 True/False/None。"
+    )
+```
+
+这里必须使用 `type()` 精确判断。
+
+因为 Python 中：
+
+```python
+isinstance(1, bool)  # False
+isinstance(True, int)  # True
+```
+
+`bool` 是 `int` 的子类。不能让整数 `1` 和 `0` 被当作合法布尔值写入事件。
+
+#### 10.4.10 Tool 事件持久化与并发安全
+
+新增：
+
+```python
+record_tool_event()
+```
+
+它复用已有的 `record_event()`，不重复实现事件序号生成逻辑。
+
+持久化需要保证：
+
+1. 锁定对应 AgentRun 父行。
+2. 检查 Run 是否存在。
+3. 检查 Run 是否处于 RUNNING。
+4. 检查 attempt 是否匹配。
+5. 使用 `populate_existing=True` 避免 Session identity map 中的旧数据。
+6. 复用统一 seq。
+7. 使用独立短事务。
+
+为什么必须检查 attempt？
 
 假设：
 
-客户端已经接收到：
+```text
+Run 第一次执行：attempt=1
+第一次执行超时
+Run 被重新执行：attempt=2
+```
+
+如果第一次执行的旧 Worker 迟到写入事件，就可能污染第二次执行的时间线。
+
+因此必须使用执行开始时保存的 attempt 快照，而不是事件发生时动态读取当前 attempt。
+
+事件序号统一递增：
 
 ```text
-id: 5
+seq=1  status_changed
+seq=2  step_started
+seq=3  tool_started
+seq=4  tool_completed
+seq=5  step_completed
 ```
 
-随后网络断开。
+这使得历史 API 和 SSE 可以使用同一排序规则。
 
-在断线期间，数据库产生了三条新事件：
+#### 10.4.11 Tool 事件采集与异常处理
 
-|  seq | status  |
-| ---: | ------- |
-|    6 | running |
-|    7 | failed  |
-|    8 | queued  |
+Tool 事件采集直接扩展现有的 `astream_events` 循环。
 
-客户端重新建立连接时，可以携带：
+不重新执行 Graph，也不增加第二套监听器。
 
-```http
-Last-Event-ID: 5
+使用：
+
+```python
+active_tools: dict[UUID, str] = {}
 ```
 
-服务端读取这个值后，查询：
+以 `tool_id` 关联工具开始和结束事件。
 
-```sql
-SELECT *
-FROM run_events
-WHERE run_id = :run_id
-  AND seq > 5
-ORDER BY seq ASC;
+执行流程：
+
+```mermaid
+flowchart TD
+    A[收到 on_tool_start] --> B[检查事件类型和工具白名单]
+    B --> C[检查 metadata.langgraph_node]
+    C --> D[持久化 tool_started]
+    D --> E[登记 active_tools]
+    E --> F[收到结束事件]
+    F --> G{事件类型}
+    G -->|on_tool_end| H[解析 ToolMessage]
+    G -->|on_tool_error| I[持久化 tool_failed]
+    H --> J[持久化 tool_completed]
+    I --> K[传播原异常]
 ```
 
-这样就可以补发：
+异常处理原则：
+
+- 正常返回：记录 `tool_completed`。
+- 业务失败：仍记录 `tool_completed`，success 为 false。
+- Python 异常：及时记录 `tool_failed`，随后传播原异常。
+- `CancelledError`：单独处理并传播，不应吞掉取消信号。
+- 数据库持久化异常：不能静默忽略。
+- 事件流结束时仍有活动 Tool：记录诊断信息并清理内存状态，不伪造终结事件。
+
+尤其需要注意：如果只看到 `tool_started`，不能直接断定 Tool 失败。也可能是结束事件持久化失败。
+
+#### 10.4.12 API、SSE 与前端时间线
+
+Tool 事件不需要独立 API，也不需要独立 SSE 连接。
+
+继续复用 RunEvent 体系。
+
+**后端 API**
+
+历史事件序列化增加：
 
 ```text
-seq = 6
-seq = 7
-seq = 8
+tool_id
+tool_name
+success
+error_type
 ```
 
-客户端不需要重新读取全部历史事件。
+并保留原有 `error` 字段。
 
-##### 10.4.8.1 为什么使用 seq，而不是 created_at？
+**SSE**
 
-因为 `created_at` 是时间戳，不能保证每条事件都有严格唯一且可靠的时间顺序。
+继续使用统一外层事件：
+
+```text
+event: run_event
+```
+
+具体事件类型放在 payload 的 `event_type` 中。
 
 例如：
 
+```json
+{
+  "run_id": "...",
+  "seq": 3,
+  "event_type": "tool_started",
+  "tool_id": "...",
+  "tool_name": "get_ticket_tool"
+}
+```
+
+断点续传仍然使用：
+
+- seq
+- Last-Event-ID
+
+不引入第二套游标机制。
+
+**前端**
+
+RunEventType 增加：
+
+```typescript
+type RunEventType =
+  | 'status_changed'
+  | 'step_started'
+  | 'step_completed'
+  | 'step_failed'
+  | 'tool_started'
+  | 'tool_completed'
+  | 'tool_failed'
+```
+
+历史 API 与 SSE 使用统一事件结构。
+
+前端通过 `run_id + seq` 去重，并按照 seq 排序。
+
+Tool 事件只更新时间线，不直接改变 Run 状态。只有 `status_changed` 才负责更新 Run 状态。
+
+这样可以避免工具调用成功就错误地认为整个 Run 已经完成。
+
+#### 10.4.13 测试策略与最终验收
+
+Tool 事件需要覆盖多个层次。
+
+| 测试层次      | 重点                                       |
+| ------------- | ------------------------------------------ |
+| 模型与持久化  | 字段、CHECK、事件序号、attempt 守卫        |
+| Tool 事件采集 | 开始、正常返回、业务失败、异常             |
+| 并发          | 同名 Tool 并发、事件关联                   |
+| 异常处理      | CancelledError、持久化失败、生命周期不完整 |
+| API           | 历史事件序列化                             |
+| SSE           | 事件推送、断点续传                         |
+| 前端          | 类型校验、去重、时间线展示                 |
+| 迁移          | upgrade、downgrade、约束检查               |
+
+本次最终验收结果：
+
+| 验收项目         | 结果       |
+| ---------------- | ---------- |
+| 完整后端测试     | 164 passed |
+| 完整前端测试     | 194 passed |
+| TypeScript       | 0 error    |
+| 前端生产构建     | 成功       |
+| 数据库迁移验证   | 成功       |
+| GitHub 代码审查  | 通过       |
+| 三项审查问题修复 | 通过       |
+
+最终提交：
+
 ```text
-事件 A：23:00:00.123
-事件 B：23:00:00.123
+b5e4551b3507953879a0efcd6d65f8d8ca860420
 ```
 
-两条事件可能拥有相同时间戳。
+#### 10.4.14 面试总结
 
-而 `seq` 是同一个 Run 内严格递增的事件序号：
+面试官问：
 
-```text
-1 → 2 → 3 → 4 → 5
-```
-
-因此，使用：
-
-```sql
-seq > last_event_id
-```
-
-比使用时间戳作为恢复依据更加可靠。
-
-##### 10.4.8.2 Last-Event-ID 与业务处理高水位的区别
-
-这是企业级 SSE 实现中非常重要的细节。
-
-需要区分两个概念：
-
-| 概念          | 含义                              |
-| ------------- | --------------------------------- |
-| Last-Event-ID | SSE 协议层已经接收或记录的事件 ID |
-| seenSeq       | 前端业务处理成功的最高事件序号    |
-
-两者不能简单地视为同一个值。
-
-例如：
-
-1. 客户端收到 `seq=6`。
-2. SSE Parser 成功解析事件。
-3. 前端业务处理函数执行失败。
-4. 此时不能认为业务已经成功处理了 `seq=6`。
-
-如果直接推进业务恢复游标，就可能导致这条事件被跳过。
-
-因此，我们的前端实现将 SSE 传输层的事件 ID 与业务处理成功高水位分开管理。
-
-只有事件业务处理成功后，才推进 `seenSeq`。
-
-这样才能避免因为业务处理失败而丢失事件。
-
-#### 10.4.9 本节核心总结
-
-本节需要掌握以下内容：
-
-1. SSE 是基于 HTTP 的服务器单向推送机制。
-2. SSE 一次连接可以持续发送多个事件。
-3. SSE 使用 `id`、`event`、`data` 等字段描述事件。
-4. 空行表示一条 SSE 事件结束。
-5. FastAPI 可以使用 `StreamingResponse` 和异步生成器实现 SSE。
-6. 心跳是 SSE 注释，不是业务事件。
-7. `Last-Event-ID` 可以帮助服务端从断点之后补发事件。
-8. 数据库 RunEvent 是事件历史的事实来源。
-9. `seq` 用于同一个 Run 内的事件排序和恢复。
-10. SSE 接收成功不等于前端业务处理成功，必须区分传输游标和业务处理高水位。
-
-#### 10.4.10 面试表达
-
-**问题：为什么企业级 Agent 项目选择 SSE，而不是不断轮询 Run 状态？**
+**为什么 Agent 系统需要单独记录 Tool 执行事件？**
 
 可以这样回答：
 
-> Agent 执行通常是一个持续时间较长的后台任务。如果使用轮询，前端需要不断请求服务端，增加 HTTP 请求数量和数据库查询压力，而且状态更新存在轮询间隔带来的延迟。
->
-> SSE 基于 HTTP 长连接，服务端可以在 Run 状态变化时主动推送事件，减少无效请求。
->
-> 在我们的项目中，RunEvent 持久化保存事件历史，SSE 负责实时传输事件。客户端断线后可以通过 Last-Event-ID 恢复尚未接收的事件，从而兼顾实时性和可靠性。
+Step 事件描述的是 Agent 的执行步骤，而 Tool 事件描述的是具体工具调用。一个 Step 可能调用多个 Tool，如果只记录 Step，就无法准确观察工具调用过程，也无法区分工具执行异常和业务操作失败。
 
-**问题：SSE 断线后如何保证事件不丢失？**
+在工程实现上，我会将 Tool 事件统一纳入 RunEvent，通过 Tool Runnable 的 run_id 关联一次具体调用，通过 attempt 防止旧执行事件污染新一轮执行，并复用统一 seq 保证事件顺序。
 
-可以这样回答：
+后端使用数据库约束和 Python 校验保证事件结构正确，前端通过 SSE 接收增量事件，并与历史 API 使用统一的数据结构。
 
-> 我们不会把 SSE 连接作为事件存储，而是将 RunEvent 持久化到数据库。每个 Run 使用递增的 seq 标识事件顺序。
->
-> 客户端重新连接时携带 Last-Event-ID，服务端根据 run_id 和 seq 查询更大的事件序号并补发。
->
-> 同时，前端会区分传输层接收位置和业务处理成功高水位，只有业务处理成功后才推进恢复位置，避免事件被错误跳过。
+这样可以形成完整的 Run、Step、Tool 三层执行可观测体系。
 
 ### 10.5 SSE 客户端解析与连接管理
 
