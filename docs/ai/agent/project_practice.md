@@ -13174,112 +13174,813 @@ Step 事件描述的是 Agent 的执行步骤，而 Tool 事件描述的是具�
 
 这样可以形成完整的 Run、Step、Tool 三层执行可观测体系。
 
-### 10.5 SSE 客户端解析与连接管理
+### 10.5 SSE 服务端
 
-#### 10.5.1 为什么需要 SSE Client？
+#### 10.5.1 SSE 服务端的职责
 
-SSE 服务端通过 HTTP 持续发送事件，但前端接收到的不是直接可用的 TypeScript 业务对象，而是网络字节流。
+SSE（Server-Sent Events）是一种基于 HTTP 的服务端单向推送机制。
 
-例如，服务端发送：
+在企业级 Agent 系统中，Agent 执行过程中会产生多种事件：
 
-```text
-id: 12
-event: status_changed
-data: {"run_id":"run-001","seq":12,"status":"running"}
-```
+- Run 状态变化
+- Step 开始、完成和失败
+- Tool 开始、完成和失败
 
-前端实际接收到的数据可能被网络拆分：
+这些事件首先持久化到数据库中的 `run_events` 表，再由 SSE 服务端读取并推送给浏览器。
 
-```text
-第 1 个 chunk：
-id: 12
-event: sta
-
-第 2 个 chunk：
-tus_changed
-data: {"run_id":"run-
-
-第 3 个 chunk：
-001","seq":12,"status":"running"}
-```
-
-因此，前端不能把一次读取到的 chunk 当作一条完整 SSE 事件。
-
-SSE Client 需要负责：
-
-1. 发起 SSE HTTP 请求。
-2. 读取 HTTP 响应流。
-3. 将字节流增量解码为文本。
-4. 解析 SSE 协议。
-5. 将完整事件转换为业务数据。
-6. 校验事件内容。
-7. 管理断线重连。
-8. 关闭连接并释放资源。
-
-#### 10.5.2 SSE Client 的整体架构
-
-我们的项目将 SSE Client 拆分为三个核心模块：
+整体架构：
 
 ```text
-frontend/src/features/agent/sse/
-├── types.ts
-├── sseParser.ts
-├── runEventStream.ts
-├── sseParser.test.ts
-└── runEventStream.test.ts
+Agent Worker
+     |
+     | 产生事件
+     v
+RunEvent Service
+     |
+     | 持久化
+     v
+run_events 数据表
+     |
+     | 查询新事件
+     v
+SSE Stream Service
+     |
+     | SSE Frame
+     v
+StreamingResponse
+     |
+     v
+Browser
 ```
 
-| 文件                | 主要职责                                   |
-| ------------------- | ------------------------------------------ |
-| `types.ts`          | 定义 SSE 事件、订阅配置等类型              |
-| `sseParser.ts`      | 将文本流解析为完整 SSE 消息                |
-| `runEventStream.ts` | 管理 HTTP 连接、读取、校验、重试和资源清理 |
+核心原则：
 
-整体数据流：
+**数据库是事件的事实来源，SSE 是事件的传输通道。**
 
-```mermaid
-flowchart TD
-    A["FastAPI SSE 服务端"] --> B["HTTP Response"]
-    B --> C["ReadableStream"]
-    C --> D["TextDecoder"]
-    D --> E["SSE Parser"]
-    E --> F["完整 SSE Message"]
-    F --> G["JSON 解析"]
-    G --> H["运行时数据校验"]
-    H --> I["onEvent 回调"]
-    I --> J["Agent Provider"]
+SSE 服务端不负责执行 Agent，也不负责决定 Run 的业务状态。
+
+#### 10.5.2 SSE 服务端与普通 HTTP 请求的区别
+
+普通 HTTP 请求通常具有以下生命周期：
+
+```text
+请求进入
+   |
+   v
+处理业务
+   |
+   v
+返回响应
+   |
+   v
+请求结束
 ```
 
-三个核心职责：
+SSE 请求则不同：
 
-- Parser：理解 SSE 协议。
-- Stream Client：管理网络连接及其生命周期。
-- Provider：处理 AgentRun 业务状态。
+```text
+请求进入
+   |
+   v
+身份认证
+   |
+   v
+建立流式响应
+   |
+   v
+持续查询事件
+   |
+   v
+持续发送事件
+   |
+   v
+连接结束
+```
 
-这种职责分离可以降低模块耦合，也便于分别测试。
+普通请求通常很快结束，而 SSE 连接可能持续几十秒甚至更久。
 
-#### 10.5.3 ReadableStream：读取 HTTP 响应流
+因此，不能简单地将普通请求的数据库资源管理方式照搬到 SSE。
 
-浏览器使用 Fetch API 建立 SSE 连接：
+#### 10.5.3 SSE Router 为什么需要独立
 
-```typescript
-const response = await fetch(url, {
-  headers: {
-    Authorization: `Bearer ${token}`,
-    Accept: 'text/event-stream',
-  },
-  signal,
+项目中普通 Run API 使用：
+
+```python
+runs_router = APIRouter(
+    prefix="/runs",
+    dependencies=[
+        Depends(
+            require_permission(
+                agent_run_service.RUN_PERMISSION
+            )
+        )
+    ],
+)
+```
+
+SSE 则单独定义：
+
+```python
+sse_router = APIRouter(prefix="/runs")
+```
+
+原因是普通权限依赖可能使用 `yield Session`。
+
+如果 SSE 直接挂在普通 Router 下，数据库 Session 可能一直存活到流式响应结束。
+
+SSE 连接持续时间较长，这会造成数据库连接资源被长期占用。
+
+因此项目采用：
+
+- SSE 使用独立 Router。
+- 在响应开始前完成认证和授权。
+- 认证完成后关闭数据库 Session。
+- 流式阶段使用独立的短生命周期 Session。
+
+设计原则：
+
+**长连接不能长期占用不必要的数据库资源。**
+
+#### 10.5.4 StreamContext 身份上下文
+
+项目通过不可变的数据结构传递身份信息：
+
+```python
+@dataclass(frozen=True)
+class StreamContext:
+    tenant_id: UUID
+    user_id: UUID
+    run_id: UUID
+```
+
+它只包含：
+
+| 字段      | 含义              |
+| --------- | ----------------- |
+| tenant_id | 租户 ID           |
+| user_id   | Run 发起人 ID     |
+| run_id    | 当前订阅的 Run ID |
+
+认证阶段负责：
+
+1. 验证用户 Token。
+2. 检查用户权限。
+3. 验证 Run 是否属于当前租户和用户。
+4. 构造 StreamContext。
+5. 关闭认证阶段的数据库 Session。
+
+后续 SSE 生成器只使用这个轻量级上下文。
+
+这样可以避免长期持有 ORM 对象或数据库 Session。
+
+#### 10.5.5 SSE HTTP 接口与 StreamingResponse
+
+项目接口：
+
+```text
+GET /api/v1/agent/runs/{run_id}/events/stream
+```
+
+支持：
+
+```text
+?after_seq=10
+```
+
+路由通过 FastAPI 的 `StreamingResponse` 返回异步生成器：
+
+```python
+return StreamingResponse(
+    stream,
+    media_type="text/event-stream",
+    headers={
+        "Cache-Control": "no-cache",
+        "X-Accel-Buffering": "no",
+        "Connection": "keep-alive",
+    },
+)
+```
+
+关键配置：
+
+| 配置                    | 作用                     |
+| ----------------------- | ------------------------ |
+| StreamingResponse       | 持续消费异步生成器       |
+| text/event-stream       | 声明 SSE 响应类型        |
+| Cache-Control: no-cache | 禁止缓存响应             |
+| X-Accel-Buffering: no   | 避免 Nginx 缓冲 SSE 数据 |
+| Connection: keep-alive  | 表达保持连接的意图       |
+
+特别注意：
+
+如果反向代理缓冲响应，服务端虽然已经生成事件，浏览器也可能无法及时收到。
+
+因此 SSE 部署时必须关注代理层的缓冲行为。
+
+#### 10.5.6 SSE Frame 数据格式
+
+一条标准 SSE 消息：
+
+```text
+id: 3
+event: run_event
+data: {"run_id":"...","seq":3,"event_type":"step_started"}
+```
+
+SSE 字段：
+
+| 字段  | 作用                    |
+| ----- | ----------------------- |
+| id    | 事件 ID，可用于断点恢复 |
+| event | 事件名称                |
+| data  | 事件数据                |
+| 空行  | 结束当前 SSE 消息       |
+
+项目使用数据库事件的 `seq` 作为 SSE 的 `id`：
+
+```python
+return (
+    f"id: {event.seq}\n"
+    f"event: run_event\n"
+    f"data: {data}\n\n"
+)
+```
+
+这样数据库事件序号与 SSE 协议中的事件 ID 保持一致。
+
+#### 10.5.7 ORM 事件转换为 SSE 数据
+
+项目中的 `format_event()` 显式构造 JSON Payload：
+
+```python
+payload = {
+    "run_id": str(event.run_id),
+    "seq": event.seq,
+    "event_type": event.event_type,
+    "status": event.status,
+    "attempt": event.attempt,
+    "error": event.error,
+    "step_id": str(event.step_id) if event.step_id else None,
+    "step_name": event.step_name,
+    "tool_id": str(event.tool_id) if event.tool_id else None,
+    "tool_name": event.tool_name,
+    "success": event.success,
+    "error_type": event.error_type,
+    "created_at": event.created_at.isoformat(),
+}
+```
+
+随后：
+
+```python
+data = json.dumps(
+    payload,
+    ensure_ascii=False,
+    separators=(",", ":"),
+)
+```
+
+显式转换有三个好处：
+
+1. 控制 SSE 对外暴露的数据字段。
+2. 避免直接序列化 ORM 对象。
+3. 将 UUID、datetime 转换为 JSON 可处理的类型。
+
+不要把数据库 ORM 对象直接交给长期运行的流式响应。
+
+#### 10.5.8 数据库轮询与事件读取
+
+项目配置：
+
+```python
+POLL_INTERVAL = 0.5
+HEARTBEAT_INTERVAL = 15.0
+BATCH_SIZE = 100
+```
+
+含义：
+
+| 配置               | 含义                   |
+| ------------------ | ---------------------- |
+| POLL_INTERVAL      | 无事件时的轮询间隔     |
+| HEARTBEAT_INTERVAL | 心跳发送间隔           |
+| BATCH_SIZE         | 单批最多读取的事件数量 |
+
+SSE 服务通过数据库轮询发现新事件：
+
+```python
+events = await run_event_service.list_run_events(
+    db,
+    context.run_id,
+    after_seq=last_seq,
+    limit=batch_size,
+)
+```
+
+事件查询必须满足：
+
+```sql
+WHERE run_id = :run_id
+  AND seq > :after_seq
+ORDER BY seq
+LIMIT :batch_size
+```
+
+例如，客户端已经收到 seq=3：
+
+```text
+1  queued
+2  running
+3  step_started
+4  tool_started
+5  tool_completed
+```
+
+服务端下一次查询：
+
+```python
+after_seq = 3
+```
+
+只返回：
+
+```text
+4  tool_started
+5  tool_completed
+```
+
+因此，`last_seq` 表示当前连接已经交付的最后一个事件序号。
+
+#### 10.5.9 短生命周期 Session
+
+项目每一轮轮询都使用独立 Session：
+
+```python
+async with factory() as db:
+    events = await run_event_service.list_run_events(
+        db,
+        context.run_id,
+        after_seq=last_seq,
+        limit=batch_size,
+    )
+
+    packed = [
+        (format_event(event), event.seq)
+        for event in events
+    ]
+
+    run = await agent_run_service.get_run(
+        db,
+        context.tenant_id,
+        context.user_id,
+        context.run_id,
+    )
+
+    status = run.status if run is not None else None
+```
+
+离开 `async with` 后：
+
+```python
+for frame, seq in packed:
+    yield frame
+    last_seq = seq
+```
+
+此时数据库 Session 已关闭。
+
+完整流程：
+
+```text
+创建 Session
+    |
+    v
+查询 RunEvent
+    |
+    v
+查询 Run 状态
+    |
+    v
+转换为普通字符串
+    |
+    v
+关闭 Session
+    |
+    v
+yield SSE Frame
+    |
+    v
+等待下一轮
+```
+
+核心原则：
+
+**只在数据库查询和数据转换阶段使用 Session，发送网络数据时释放 Session。**
+
+#### 10.5.10 Last-Event-ID 断点恢复
+
+SSE 协议支持通过 `Last-Event-ID` 表示客户端最后接收到的事件 ID。
+
+项目同时支持：
+
+- `Last-Event-ID` 请求头。
+- `after_seq` 查询参数。
+
+项目的优先级：
+
+```python
+def _resolve_start_seq(
+    last_event_id: str | None,
+    after_seq: int,
+) -> int:
+    if last_event_id is None:
+        return after_seq
+
+    if re.fullmatch(r"[0-9]+", last_event_id) is None:
+        raise HTTPException(
+            status_code=400,
+            detail="Last-Event-ID 必须为非负整数",
+        )
+
+    return int(last_event_id)
+```
+
+规则：
+
+| Last-Event-ID | after_seq | 最终使用 |
+| ------------- | --------: | -------: |
+| 不存在        |         5 |        5 |
+| 8             |         5 |        8 |
+| 非法字符串    |         5 | HTTP 400 |
+
+恢复流程：
+
+```text
+客户端最后收到 seq=8
+       |
+       v
+连接断开
+       |
+       v
+重新建立 SSE 连接
+       |
+       v
+Last-Event-ID: 8
+       |
+       v
+服务端查询 seq > 8
+       |
+       v
+继续发送后续事件
+```
+
+注意：
+
+这里的游标语义是从指定序号之后开始读取，而不是重新发送指定序号本身。
+
+#### 10.5.11 Run 终态判断
+
+项目定义三种终态：
+
+```python
+TERMINAL_STATUSES = frozenset({
+    AgentRunStatus.COMPLETED,
+    AgentRunStatus.FAILED,
+    AgentRunStatus.CANCELLED,
 })
 ```
 
-读取响应体：
+Run 进入终态后，Agent 本次执行已经结束。
 
-```typescript
+但是：
+
+**Run 进入终态不等于所有事件都已经发送完毕。**
+
+例如：
+
+```text
+seq=1 queued
+seq=2 running
+seq=3 step_started
+seq=4 status_changed completed
+seq=5 tool_completed
+```
+
+如果本次查询的批次大小限制导致只取到前四条，立即关闭连接就会遗漏 seq=5。
+
+因此必须执行终态排空。
+
+#### 10.5.12 终态 Drain 机制
+
+项目通过 `_drain_events()` 排空剩余事件：
+
+```python
+async def _drain_events(
+    context,
+    after_seq,
+    factory,
+    batch_size,
+    is_disconnected,
+):
+    cursor = after_seq
+
+    while True:
+        if await is_disconnected():
+            return
+
+        async with factory() as db:
+            events = await run_event_service.list_run_events(
+                db,
+                context.run_id,
+                after_seq=cursor,
+                limit=batch_size,
+            )
+
+            packed = [
+                (format_event(event), event.seq)
+                for event in events
+            ]
+
+        for frame, seq in packed:
+            yield frame
+            cursor = seq
+
+        if len(packed) < batch_size:
+            return
+```
+
+执行过程：
+
+1. 检查客户端是否断开。
+2. 创建短 Session。
+3. 查询下一批事件。
+4. 转换为 SSE Frame。
+5. 关闭 Session。
+6. 发送事件并推进 cursor。
+7. 如果本批数量不足 batch_size，结束排空。
+8. 否则继续查询下一批。
+
+主循环在确认 Run 进入终态后调用：
+
+```python
+if status in TERMINAL_STATUSES:
+    async for frame in _drain_events(
+        context,
+        last_seq,
+        factory,
+        batch_size,
+        is_disconnected,
+    ):
+        yield frame
+
+    return
+```
+
+因此连接结束的条件不是单纯看到 completed 事件，而是 Run 已进入终态，并且剩余事件已经排空。
+
+#### 10.5.13 SSE 心跳机制
+
+项目定义：
+
+```python
+HEARTBEAT_FRAME = ": heartbeat\n\n"
+```
+
+SSE 中以冒号开头的内容是注释，不属于业务事件。
+
+发送逻辑：
+
+```python
+if now - last_emit >= heartbeat_interval:
+    yield HEARTBEAT_FRAME
+    last_emit = now
+    continue
+```
+
+心跳作用：
+
+- 保持连接活跃。
+- 避免部分代理或网络设备因长时间无数据而关闭连接。
+- 不产生新的 RunEvent。
+- 不推进 last_seq。
+- 不改变 Run 业务状态。
+
+心跳和业务事件必须严格区分。
+
+#### 10.5.14 客户端断开与 Run 取消
+
+项目通过：
+
+```python
+request.is_disconnected
+```
+
+检查客户端连接状态。
+
+路由将其传递给：
+
+```python
+stream_run_events(
+    context,
+    after_seq=start_seq,
+    is_disconnected=request.is_disconnected,
+    session_factory=...,
+)
+```
+
+服务端在轮询和 drain 阶段都检查客户端是否断开。
+
+这里必须区分两个概念：
+
+| 操作       | 含义                |
+| ---------- | ------------------- |
+| 断开 SSE   | 停止事件订阅        |
+| Cancel Run | 取消后台 Agent 执行 |
+
+断开 SSE 不会自动取消 Agent Run。
+
+后台 Agent 可以在浏览器断开后继续执行，后续重新订阅时再从数据库恢复事件。
+
+真正取消任务必须调用独立的 Run Cancel API。
+
+#### 10.5.15 SSE 服务端完整生命周期
+
+```mermaid
+flowchart TD
+    A[浏览器请求 SSE] --> B[认证与权限检查]
+    B --> C[验证 Run 归属]
+    C --> D[构造 StreamContext]
+    D --> E[关闭认证 Session]
+    E --> F[解析恢复游标]
+    F --> G[StreamingResponse]
+    G --> H[检查客户端断开]
+    H --> I[短 Session 查询事件和 Run 状态]
+    I --> J[格式化 SSE Frame]
+    J --> K[关闭 Session]
+    K --> L[发送事件]
+    L --> M{Run 是否终态}
+    M -->|否| N{是否需要心跳}
+    N -->|是| O[发送心跳]
+    N -->|否| P[等待下一轮轮询]
+    O --> P
+    P --> H
+    M -->|是| Q[Drain 剩余事件]
+    Q --> R[关闭 SSE 流]
+```
+
+#### 10.5.16 本节核心知识总结
+
+| 关键机制           | 解决的问题                   |
+| ------------------ | ---------------------------- |
+| 独立 SSE Router    | 避免长期持有普通请求 Session |
+| StreamContext      | 分离认证阶段和流式阶段       |
+| StreamingResponse  | 持续输出事件                 |
+| format_event       | 将 ORM 事件转换为 SSE Frame  |
+| seq                | 保证事件顺序和恢复位置       |
+| Last-Event-ID      | 支持断线恢复                 |
+| 短生命周期 Session | 控制数据库连接资源           |
+| BATCH_SIZE         | 控制单次查询规模             |
+| HEARTBEAT_INTERVAL | 保持连接活跃                 |
+| Drain              | 避免终态时遗漏事件           |
+| is_disconnected    | 及时停止无用订阅             |
+
+#### 10.5.17 面试表达
+
+**问题：企业级 Agent 系统如何实现 SSE 实时事件推送？**
+
+可以这样回答：
+
+在我们的企业级售后工单 Agent 项目中，Agent 执行期间会将 Run、Step 和 Tool 事件统一持久化到 RunEvent 表。
+
+SSE 服务端通过 FastAPI StreamingResponse 建立 HTTP 流，独立轮询数据库中指定 Run 的新事件，并按照 seq 顺序转换为 SSE Frame 推送给浏览器。
+
+为了支持断线恢复，我们使用 Last-Event-ID 作为恢复游标；为了避免长连接占用数据库资源，认证阶段和每轮事件查询都使用短生命周期 Session；同时通过心跳维持连接活跃，并在 Run 进入终态后执行 Drain，确保剩余事件全部发送。
+
+另外，SSE 连接生命周期与 Agent Run 执行生命周期相互独立，客户端断开订阅不会自动取消后台任务。
+
+### 10.6 SSE 客户端与可靠性
+
+#### 10.6.1 SSE 客户端的整体架构
+
+SSE 服务端负责持续推送 RunEvent，客户端负责接收、解析、校验和分发事件。
+
+客户端不能简单地把服务端返回的字节流直接当作 JSON 处理，因为 SSE 是一种基于文本的流式协议。
+
+客户端需要完成以下工作：
+
+1. 建立 HTTP SSE 连接。
+2. 持续读取响应字节流。
+3. 将字节增量解码为文本。
+4. 按 SSE 协议解析文本。
+5. 将完整 SSE Message 转换为业务事件。
+6. 校验事件结构和所属 Run。
+7. 将合法事件交给上层业务。
+8. 连接异常时根据策略决定是否重连。
+9. 组件卸载或主动关闭时释放资源。
+
+整体架构：
+
+```mermaid
+flowchart TD
+    A["SSE Server"] --> B["Fetch"]
+    B --> C["ReadableStream"]
+    C --> D["TextDecoder"]
+    D --> E["SSE Parser"]
+    E --> F["SSE Message"]
+    F --> G["JSON Parse"]
+    G --> H["Runtime Validation"]
+    H --> I["Run ID Validation"]
+    I --> J["onEvent"]
+    B --> K["Reconnect Manager"]
+    K --> B
+    L["AbortController"] --> B
+    L --> K
+```
+
+客户端可以从职责上划分为三个部分：
+
+| 模块              | 核心职责                                 |
+| ----------------- | ---------------------------------------- |
+| SSE Parser        | 将文本解析为符合 SSE 协议的 Message      |
+| Stream Client     | 管理连接、读取数据、解析事件、校验和分发 |
+| Reconnect Manager | 处理连接失败、退避、重试和重试上限       |
+
+这三个部分需要保持职责清晰。
+
+Parser 不应该决定是否重连，重连管理器也不应该负责解析 SSE 的 data 字段。
+
+#### 10.6.2 ReadableStream 与增量读取
+
+使用 Fetch 建立 SSE 连接：
+
+```ts
+const response = await fetch(url, {
+  method: 'GET',
+  headers: {
+    Accept: 'text/event-stream',
+  },
+  signal: abortController.signal,
+})
+```
+
+响应体是一个 ReadableStream：
+
+```ts
 const reader = response.body?.getReader()
+```
 
-if (!reader) {
-  throw new Error('Response body is unavailable')
+通过 `reader.read()` 持续读取数据：
+
+```ts
+while (true) {
+  const { value, done } = await reader.read()
+
+  if (done) {
+    break
+  }
+
+  // 处理当前数据块
 }
+```
+
+这里有一个重要问题：
+
+**一次 read() 不一定对应一个完整的 SSE Message。**
+
+例如服务端发送：
+
+```text
+id: 1
+event: run_event
+data: {"status":"running"}
+```
+
+客户端可能收到：
+
+```text
+第一个 chunk:
+id: 1
+event:
+
+第二个 chunk:
+ run_event
+data: {"status":"running"}
+```
+
+也可能一个 chunk 中包含多个事件。
+
+因此不能假设一个 chunk 就是一条完整消息。
+
+客户端必须维护缓冲区，等待完整的 SSE 消息边界出现。
+
+#### 10.6.3 TextDecoder 增量解码
+
+ReadableStream 返回的是 Uint8Array，而不是 JavaScript 字符串。
+
+需要使用 TextDecoder 将字节转换成文本：
+
+```ts
+const decoder = new TextDecoder('utf-8')
 
 while (true) {
   const { value, done } = await reader.read()
@@ -13288,158 +13989,151 @@ while (true) {
     break
   }
 
-  // 处理当前读取到的字节
+  const text = decoder.decode(value, {
+    stream: true,
+  })
+
+  parser.push(text)
 }
 ```
 
-这里有两个重要对象：
+这里的 `stream: true` 非常重要。
 
-| 对象             | 含义                       |
-| ---------------- | -------------------------- |
-| `ReadableStream` | HTTP 响应体的可读数据流    |
-| `reader`         | 负责从数据流中逐步读取数据 |
+因为 UTF-8 字符可能由多个字节组成。
 
-`reader.read()` 返回：
-
-- `value`：本次读取到的字节数据，通常是 `Uint8Array`。
-- `done`：流是否已经结束。
-
-需要特别注意：
-
-**一次** `**reader.read()**` **不代表读取到了一条完整 SSE 事件。**
-
-它只代表当前读取到了一批可用字节。
-
-#### 10.5.4 TextDecoder：将字节流转换为文本
-
-HTTP 响应流读取到的是字节数据，需要使用 `TextDecoder` 解码。
-
-```typescript
-const decoder = new TextDecoder('utf-8')
-
-const text = decoder.decode(value, {
-  stream: true,
-})
-```
-
-为什么使用 `stream: true`？
-
-因为 UTF-8 字符可能由多个字节组成，而网络可能在字符中间拆分数据。
-
-例如：
+例如一个中文字符可能跨越两个 chunk：
 
 ```text
-第一次读取：字符的前两个字节
-第二次读取：字符的最后一个字节
+Chunk 1：字符的前几个字节
+Chunk 2：字符剩余的字节
 ```
 
-如果每次都独立解码，就可能出现字符损坏。
+如果每次都独立解码，可能出现乱码或解码错误。
 
-使用：
+使用 `stream: true` 后，TextDecoder 会保留尚未完成的字符字节，等待后续数据。
 
-```typescript
-decoder.decode(value, {
-  stream: true,
-})
-```
+当整个流结束时，需要执行最后一次 flush：
 
-可以保留尚未组成完整字符的字节，等待后续 chunk。
-
-当整个响应流结束时，还需要调用：
-
-```typescript
+```ts
 const remaining = decoder.decode()
+
+parser.push(remaining)
+parser.finish()
 ```
 
-完成剩余解码工作。
+这样可以处理解码器内部尚未输出的内容。
 
-**核心原则：网络字节流必须增量解码，不能假设每个 chunk 都包含完整文本。**
+需要区分：
 
-#### 10.5.5 SSE Parser：增量解析事件
+- `TextDecoder` 解决的是字节到文本的增量解码。
+- `SSE Parser` 解决的是文本到 SSE Message 的协议解析。
 
-TextDecoder 解决的是字节到文本的转换问题。
+二者不是同一个职责。
 
-但文本仍然可能是不完整的 SSE 消息。
+#### 10.6.4 SSE Parser 增量解析
 
-例如，服务端发送：
+SSE Parser 的核心任务是：
 
-```text
-id: 12
-event: status_changed
-data: {"status":"running"}
-```
+**将任意分块到达的文本，解析成完整的 SSE Message。**
 
-网络可能将其拆分成：
-
-```text
-chunk 1:
-id: 12
-event: sta
-chunk 2:
-tus_changed
-data: {"status":"running"}
-chunk 3:
-\n
-```
-
-因此，Parser 必须维护内部缓冲区。
-
-基本处理流程：
-
-```mermaid
-flowchart TD
-    A["接收新文本 chunk"] --> B["追加到内部缓冲区"]
-    B --> C["查找完整行"]
-    C --> D{"是否找到完整行？"}
-    D -->|否| E["保留剩余文本"]
-    D -->|是| F["处理这一行"]
-    F --> G{"是否遇到空行？"}
-    G -->|是| H["派发完整 SSE 事件"]
-    G -->|否| C
-    H --> C
-```
-
-Parser 需要处理：
-
-- 一条事件跨多个 chunk。
-- 一个 chunk 包含多条事件。
-- 一行内容跨多个 chunk。
-- 事件字段跨多个 chunk。
-- 事件结束空行跨多个 chunk。
-
-#### 10.5.6 换行符处理
-
-SSE 支持三种换行形式：
-
-| 换行形式 | 名称 |
-| -------- | ---- |
-| `\n`     | LF   |
-| `\r\n`   | CRLF |
-| `\r`     | CR   |
-
-Parser 必须正确处理这三种格式。
-
-特别是 CRLF 可能跨 chunk：
-
-```text
-chunk 1:
-id: 12\r
-
-chunk 2:
-\ndata: hello\r\n\r\n
-```
-
-如果 Parser 没有保存必要的解析状态，就可能把 CRLF 错误地识别成两个换行。
-
-因此，项目中的 SSE Parser 需要具备跨 chunk 的换行识别能力。
-
-#### 10.5.7 SSE Message 与业务数据校验
-
-Parser 解析完成后，得到的是 SSE 协议层消息。
+SSE 协议使用空行作为一条消息的结束标志。
 
 例如：
 
-```typescript
+```text
+id: 12
+event: run_event
+data: {"status":"running"}
+```
+
+Parser 需要识别以下字段：
+
+| 字段  | 含义                     |
+| ----- | ------------------------ |
+| data  | 消息数据                 |
+| event | 事件类型                 |
+| id    | 事件 ID                  |
+| retry | 服务端建议的重连等待时间 |
+
+Parser 需要支持多种换行符：
+
+- LF：`\n`
+- CRLF：`\r\n`
+- CR：`\r`
+
+不能只支持 LF。
+
+特别需要注意 CRLF 跨 chunk 的情况：
+
+```text
+Chunk 1 末尾：\r
+Chunk 2 开头：\n
+```
+
+这两个字符共同构成一个 CRLF 换行符。
+
+如果 Parser 在第一个 chunk 结束时已经消费了 CR，就必须记录待处理状态，避免第二个 chunk 开头的 LF 被误认为额外的空行。
+
+Parser 还需要处理以下情况：
+
+**1. 多行 data**
+
+```text
+data: first line
+data: second line
+```
+
+最终 data 应当是：
+
+```text
+first line
+second line
+```
+
+多个 data 字段之间使用换行符连接。
+
+**2. 注释与心跳**
+
+```text
+: heartbeat
+```
+
+以冒号开头的行属于注释，不应该作为业务事件交给上层。
+
+**3. id 继承**
+
+SSE 规范允许后续消息继承此前有效的事件 ID。
+
+客户端需要正确处理：
+
+- 新的 id 字段。
+- 空 id 对继承状态的重置。
+- 含有 NUL 字符的非法 id。
+- 没有显式 id 的后续消息。
+
+**4. 空 data 与没有 data 的区别**
+
+不能简单地将空字符串等同于没有 data 字段。
+
+Parser 必须保留这两种情况的语义差异。
+
+**5. retry 字段**
+
+Parser 可以识别 SSE 的 retry 字段，并解析合法的数字形式。
+
+但需要注意：
+
+项目虽然支持解析该字段，实际重连策略主要由客户端自己的退避逻辑和服务端 HTTP Retry-After 响应头控制。
+
+不能把 Parser 解析 retry 字段等同于客户端已经采用该字段控制重连。
+
+#### 10.6.5 SSE Message 与业务事件校验
+
+Parser 输出的是 SSE Message，而不是已经可信的业务事件。
+
+例如：
+
+```ts
 interface SSEMessage {
   id: string
   event: string
@@ -13447,492 +14141,507 @@ interface SSEMessage {
 }
 ```
 
-注意，`data` 仍然是字符串。
+接下来需要解析 JSON：
 
-接下来由 Stream Client 负责 JSON 解析和业务数据校验。
-
-```typescript
+```ts
 const payload = JSON.parse(message.data)
-
-if (payload.run_id !== expectedRunId) {
-  throw new Error('Run ID mismatch')
-}
-
-await onEvent(payload)
 ```
 
-以上只是简化示例，实际项目还需要对字段类型、必需字段、状态值等进行运行时校验。
-
-为什么必须校验 `run_id`？
-
-因为前端可能同时订阅多个 Run。
-
-如果某条事件属于另一个 Run，却被交给当前订阅，就可能污染错误的聊天消息和时间线。
-
-因此：
-
-**不能只依赖 TypeScript 类型声明，网络数据必须经过运行时校验。**
-
-TypeScript 类型主要在编译阶段提供约束，无法自动验证服务器实际发送的数据。
-
-#### 10.5.8 SSE Parser 与 Stream Client 的职责边界
-
-这是整个客户端设计中非常重要的分层原则。
-
-| 能力                | SSE Parser | Stream Client |
-| ------------------- | ---------- | ------------- |
-| 识别 SSE 字段       | 是         | 否            |
-| 处理空行            | 是         | 否            |
-| 跨 chunk 缓冲       | 是         | 否            |
-| 识别 CR/LF/CRLF     | 是         | 否            |
-| 发起 HTTP 请求      | 否         | 是            |
-| 读取 Response       | 否         | 是            |
-| JSON 解析与业务校验 | 否         | 是            |
-| 重试和退避          | 否         | 是            |
-| AbortSignal 管理    | 否         | 是            |
-| 资源清理            | 否         | 是            |
-
-这种拆分带来两个好处：
-
-1. Parser 可以脱离网络环境独立测试。
-2. Stream Client 可以复用 Parser，不必重复实现 SSE 协议解析。
-
-#### 10.5.9 本节核心总结
-
-本节需要掌握以下知识：
-
-1. `ReadableStream` 负责持续读取 HTTP 响应。
-2. `reader.read()` 返回的是一批字节，不保证是一条完整事件。
-3. `TextDecoder` 将字节转换为文本。
-4. `stream: true` 用于保留跨 chunk 的 UTF-8 解码状态。
-5. SSE Parser 通过缓冲区实现增量解析。
-6. Parser 必须处理 LF、CRLF 和 CR。
-7. SSE Parser 负责协议解析，Stream Client 负责连接管理。
-8. JSON 数据需要运行时校验。
-9. `run_id` 校验可以防止不同 Run 的事件串流污染。
-
-#### 10.5.10 面试表达
-
-**问题：为什么 SSE 客户端不能直接使用每次 fetch reader.read() 返回的数据？**
-
-可以这样回答：
-
-> 因为网络传输的 chunk 边界与 SSE 协议的事件边界没有必然关系。
->
-> 一条 SSE 事件可能跨多个 chunk，一个 chunk 也可能包含多条事件。
->
-> 因此需要使用 TextDecoder 进行增量解码，再通过带缓冲区的 SSE Parser 识别完整事件，最后进行 JSON 解析和运行时校验。
-
-**问题：为什么需要把 SSE Parser 和连接管理分开？**
-
-可以这样回答：
-
-> SSE Parser 负责协议层解析，包括字段识别、换行处理、事件边界识别和跨 chunk 缓冲。
->
-> Stream Client 负责网络连接、响应读取、重试、取消和资源释放。
->
-> 两者分离后，Parser 可以独立测试，连接管理也不会和协议解析逻辑耦合，有利于维护和扩展。
-
-### 10.6 SSE 重连、退避策略与资源生命周期管理
-
-#### 10.6.1 为什么 SSE 需要自动重连？
-
-SSE 使用持续的 HTTP 响应连接向前端推送事件，但网络连接并不可靠。
-
-实际运行中可能出现：
-
-- 用户网络短暂断开。
-- 服务端暂时不可用。
-- 代理服务器关闭空闲连接。
-- HTTP 请求意外失败。
-- 浏览器网络环境发生变化。
+但是 JSON.parse 成功，不代表业务数据合法。
 
 例如：
 
-```text
-前端                         后端
- |                             |
- |-------- 建立 SSE 连接 ------>|
- |                             |
- |<------- queued -------------|
- |                             |
- |<------- running ------------|
- |                             |
- |       网络突然断开           |
- |                             |
- |          连接中断             |
+```json
+{
+  "run_id": "run-123",
+  "seq": "not-a-number",
+  "event_type": "status_changed"
+}
 ```
 
-如果没有自动重连，前端就可能无法收到后续事件。
+这段 JSON 语法正确，但业务结构可能不符合要求。
 
-例如，后端 Run 已经进入 `completed`，但前端仍然显示 `running`。
+因此需要运行时校验：
 
-因此，SSE Client 需要具备自动重连能力。
+```ts
+function validateRunEvent(
+  value: unknown,
+): RunEvent | null {
+  // 校验对象结构
+  // 校验字段类型
+  // 校验事件类型
+  // 校验必要字段
+  // 不合法则拒绝
+}
+```
 
-需要特别注意：
+需要重点校验：
 
-**SSE 重连不等于重新创建 AgentRun。**
+- `run_id` 是否为合法字符串。
+- `seq` 是否为合法序号。
+- `event_type` 是否属于允许的事件类型。
+- `status` 是否符合允许的状态值。
+- `attempt` 是否符合要求。
+- Tool 和 Step 事件的字段是否符合各自结构。
+- `success` 是否为 Boolean 或允许的 null。
+- 不同事件类型的 `error` 等字段是否符合约束。
 
-重连只是重新建立事件订阅，仍然订阅原来的 `run_id`。
+还需要进行 Run ID 隔离：
 
-#### 10.6.2 自动重连的基本流程
+```ts
+if (event.run_id !== expectedRunId) {
+  return
+}
+```
+
+避免将其他 Run 的事件错误地分发给当前订阅者。
+
+整体处理流程：
 
 ```mermaid
 flowchart TD
-    A["建立 SSE 连接"] --> B["读取事件流"]
-    B --> C{"连接是否正常结束？"}
-    C -->|发生错误或意外结束| D["判断是否允许重试"]
-    D --> E{"是否达到重试上限？"}
-    E -->|是| F["通知不可恢复错误"]
-    E -->|否| G["计算等待时间"]
-    G --> H["等待"]
-    H --> I["重新建立 SSE 连接"]
-    I --> B
-    C -->|Run 已进入终态| J["停止订阅"]
+    A["SSE Message"] --> B["JSON.parse"]
+    B --> C{"JSON 合法？"}
+    C -- 否 --> X["拒绝事件"]
+    C -- 是 --> D["Runtime Validation"]
+    D --> E{"结构合法？"}
+    E -- 否 --> X
+    E -- 是 --> F{"run_id 匹配？"}
+    F -- 否 --> X
+    F -- 是 --> G["onEvent(event)"]
 ```
 
-需要区分三种情况：
+这里的核心原则是：
 
-| 情况           | 处理方式             |
-| -------------- | -------------------- |
-| 网络暂时错误   | 根据重试策略重新连接 |
-| Run 已进入终态 | 停止订阅             |
-| 达到重试上限   | 停止重试并通知业务层 |
+**协议解析成功，不代表业务事件可信。**
 
-我们的项目中，以下状态属于终态：
+#### 10.6.6 Parser 游标与业务恢复游标
 
-- `completed`
-- `failed`
-- `cancelled`
+项目中需要区分两种游标：
 
-终态事件处理完成后，不应该继续重连。
+| 游标               | 含义                                   |
+| ------------------ | -------------------------------------- |
+| Parser lastEventId | SSE 协议层最近解析到的事件 ID          |
+| restoreCursor      | 客户端已经成功接收并交付的业务事件游标 |
 
-#### 10.6.3 为什么不能无限快速重试？
+两者不能混为一谈。
 
-假设服务端发生故障，客户端每隔 100ms 就重新建立连接。
-
-如果有 10,000 个客户端：
+假设客户端收到：
 
 ```text
-10,000 个客户端
-       |
-       v
-每 100ms 重试一次
-       |
-       v
-大量 HTTP 请求持续涌入
-       |
-       v
-服务端压力进一步增加
+id: 100
+data: {"invalid": true}
 ```
 
-这可能产生重试风暴（Retry Storm）。
+Parser 可能已经识别了事件 ID 100。
 
-重试风暴会让原本已经发生故障的服务承受更多请求，进一步恶化故障。
+但如果业务事件校验失败，就不能认为客户端已经成功处理了事件 100。
 
-正确做法是采用指数退避（Exponential Backoff）。
+项目采用的恢复游标推进原则：
 
-#### 10.6.4 指数退避 Exponential Backoff
+1. 收到完整 SSE Message。
+2. 解析 JSON。
+3. 完成运行时结构校验。
+4. 校验 Run ID。
+5. 成功调用 `onEvent`。
+6. 最后推进 `restoreCursor`。
 
-指数退避的核心思想：
+也就是说：
 
-**连续失败次数越多，下一次重试等待时间越长。**
+**只有合法事件成功交付给上层业务后，才允许推进业务恢复游标。**
+
+这样可以避免因解析失败或业务校验失败而跳过尚未成功交付的事件。
+
+#### 10.6.7 自动重连与指数退避
+
+SSE 连接可能因为多种原因中断：
+
+- 网络短暂断开。
+- 服务端重启。
+- 代理服务器关闭连接。
+- 请求超时。
+- 浏览器网络状态变化。
+- 服务端返回可重试的 HTTP 错误。
+
+因此客户端需要具备自动重连能力。
+
+但是不能在连接失败后立即无限重试。
+
+否则可能造成：
+
+- 服务端瞬间承受大量请求。
+- 数据库轮询压力增加。
+- 网络抖动时产生重连风暴。
+- 多个客户端同时重试，形成集中请求。
+
+通常采用指数退避策略。
 
 基本公式：
 
 [
-delay_n = \min(baseDelay \times 2^n,\ maxDelay)
+delay_n = \min(base \times 2^n,\ maxDelay)
 ]
-
-假设：
-
-- 初始等待时间：500ms。
-- 最大等待时间：8000ms。
-
-| 失败次数 | 等待时间 |
-| -------: | -------: |
-|  第 1 次 |    500ms |
-|  第 2 次 |   1000ms |
-|  第 3 次 |   2000ms |
-|  第 4 次 |   4000ms |
-|  第 5 次 |   8000ms |
-|  第 6 次 |   8000ms |
-
-代码示例：
-
-```typescript
-function getRetryDelay(
-  retryCount: number,
-  baseDelay = 500,
-  maxDelay = 8000,
-): number {
-  return Math.min(
-    baseDelay * 2 ** retryCount,
-    maxDelay,
-  )
-}
-```
-
-实际工程中还可以加入随机抖动（Jitter），避免大量客户端在相同时间重新发起请求。
 
 例如：
-
-[
-delay = random(0,\ exponentialDelay)
-]
-
-随机抖动可以让客户端的重试时间分散开来。
-
-#### 10.6.5 连续失败次数与稳定连接
-
-重试次数需要有明确的管理规则。
-
-假设：
 
 ```text
-第 1 次连接：失败
-第 2 次连接：失败
-第 3 次连接：成功
-第 3 次连接：稳定运行
-第 4 次连接：失败
+第 1 次：500ms
+第 2 次：1000ms
+第 3 次：2000ms
+第 4 次：4000ms
+第 5 次：8000ms
 ```
 
-如果连接已经稳定，却一直保留之前的连续失败次数，那么后续重试可能仍然使用很长的等待时间。
+达到最大等待时间后，不再继续增长。
 
-因此，可以在连接稳定后重置连续失败计数。
+项目采用的主要参数：
 
-这里需要注意：
+| 参数             |        值 |
+| ---------------- | --------: |
+| 基础等待时间     |     500ms |
+| 指数退避上限     |     15 秒 |
+| 随机抖动范围     | 80%～120% |
+| 最大连续失败次数 |      5 次 |
+| 最大累计重试次数 |      8 次 |
+| 稳定连接时间     |     10 秒 |
 
-HTTP 请求成功返回，不一定代表连接已经稳定。
+随机抖动：
 
-项目中采用的是稳定连接后重置连续失败计数的策略，而不是简单地在收到 HTTP 200 时立即认定连接稳定。
+```ts
+const jitter = 0.8 + Math.random() * 0.4
 
-#### 10.6.6 HTTP 状态码与重试策略
+const delay = baseDelay * jitter
+```
 
-并不是所有 HTTP 错误都应该采用相同的重试策略。
+随机抖动可以避免大量客户端在同一时间集中重连。
 
-| 状态码 | 含义                | 处理思路              |
-| ------ | ------------------- | --------------------- |
-| 401    | 未认证或 Token 失效 | 通知认证层处理        |
-| 403    | 没有访问权限        | 不重试                |
-| 404    | Run 不存在          | 不重试                |
-| 429    | 请求过于频繁        | 根据 Retry-After 等待 |
-| 500    | 服务端内部错误      | 可以重试              |
-| 502    | 网关错误            | 可以重试              |
-| 503    | 服务暂时不可用      | 可以重试              |
-| 504    | 网关超时            | 可以重试              |
+**连续失败次数与累计重试次数的区别：**
 
-需要根据错误性质区分：
+- 连续失败次数：表示最近连续失败的次数。
+- 累计重试次数：表示整个订阅生命周期内已经发生的重试次数。
 
-- 永久性错误：重试通常无法解决。
-- 暂时性错误：等待一段时间后可能恢复。
+连接稳定运行达到 10 秒后，可以重置连续失败次数。
 
-不能对所有错误都采用无限重试。
+但是累计重试次数不应因此自动清零，否则可能绕过整体重试上限。
 
-#### 10.6.7 Retry-After：服务器建议等待时间
+#### 10.6.8 HTTP 错误分类与 Retry-After
 
-HTTP 429 表示请求过于频繁。
+并不是所有 HTTP 错误都应该重试。
 
-服务端可以通过 `Retry-After` 告诉客户端建议等待多久。
+不同错误需要不同处理方式：
 
-例如：
+| HTTP 状态码 | 处理策略                       |
+| ----------- | ------------------------------ |
+| 401         | 交给认证层处理，不直接无限重试 |
+| 403         | 权限不足，不重试               |
+| 404         | Run 不存在或资源不存在，不重试 |
+| 429         | 限流，根据 Retry-After 等待    |
+| 5xx         | 服务端暂时异常，可以重试       |
+| 网络异常    | 根据退避策略重试               |
+
+其中 429 需要重点关注。
+
+服务端可能返回：
 
 ```http
 HTTP/1.1 429 Too Many Requests
 Retry-After: 5
 ```
 
-表示建议等待 5 秒。
+表示客户端至少应该等待 5 秒后再重试。
 
-`Retry-After` 也可能使用 HTTP 日期，而不只是秒数。
+Retry-After 可能有两种格式：
 
-例如：
+**1. 秒数**
+
+```http
+Retry-After: 5
+```
+
+表示等待 5 秒。
+
+**2. HTTP 日期**
 
 ```http
 Retry-After: Sun, 06 Dec 2026 12:00:00 GMT
 ```
 
-因此，客户端需要支持两种解析方式：
+表示在指定时间之后再重试。
 
-1. 秒数。
-2. HTTP 日期。
+客户端需要正确解析两种格式。
 
-我们的项目对等待时间进行边界限制：
+项目采用的 Retry-After 等待范围：
 
-| 限制         |  时间 |
+| 参数         |    值 |
 | ------------ | ----: |
 | 最小等待时间 | 250ms |
-| 最大等待时间 |   15s |
+| 最大等待时间 | 15 秒 |
 
-这样可以避免服务端返回异常等待值，导致客户端重试过快或等待过久。
+Retry-After 和指数退避的职责不同：
 
-#### 10.6.8 AbortController：主动取消 SSE 连接
+- 指数退避是客户端自己计算等待时间。
+- Retry-After 是服务端通过响应头给出的等待建议。
 
-自动重连处理的是意外断开。
+客户端需要结合服务端建议和自身等待上限执行重试。
 
-实际业务中，还需要主动取消订阅。
+#### 10.6.9 连接成功不代表 Run 已经结束
 
-例如：
+这是 SSE 客户端非常容易忽略的一个问题。
 
-- 用户离开聊天页面。
-- 用户取消当前订阅。
-- 用户重新订阅同一个 Run。
-- React 组件卸载。
-- 旧连接已经失效。
+假设：
 
-浏览器提供 `AbortController`。
+```text
+1. 客户端连接成功。
+2. 收到 Run 的 running 事件。
+3. 网络连接意外断开。
+4. 服务端没有发送 completed 事件。
+```
 
-基本示例：
+此时不能认为 Run 已经结束。
 
-```typescript
+因为：
+
+**SSE 连接的结束不等于 Agent Run 生命周期的结束。**
+
+只有观察到明确的业务终态事件，才能确定 Run 已进入终态。
+
+项目的终态包括：
+
+- completed
+- failed
+- cancelled
+
+如果连接意外结束，但没有观察到终态，就应该视为连接异常，进入重连流程。
+
+反过来，如果已经收到终态事件，就不应该因为流正常结束而继续重连。
+
+必须区分：
+
+| 状态           | 含义                        |
+| -------------- | --------------------------- |
+| SSE 连接状态   | 当前客户端连接是否正常      |
+| Agent Run 状态 | 后台 Agent 执行到了哪个阶段 |
+
+二者是不同的状态体系。
+
+#### 10.6.10 AbortController 与订阅取消
+
+浏览器使用 AbortController 取消 Fetch 请求：
+
+```ts
 const controller = new AbortController()
 
-const response = await fetch(url, {
+fetch(url, {
   signal: controller.signal,
 })
+```
 
-// 主动取消请求
+主动取消：
+
+```ts
 controller.abort()
 ```
 
-`AbortController` 可以取消支持 AbortSignal 的异步操作。
+这样可以终止当前浏览器侧 SSE 请求。
 
-这里必须区分两个概念：
+但必须明确：
 
-| 操作          | 含义                   |
-| ------------- | ---------------------- |
-| 取消 SSE 订阅 | 前端不再接收事件       |
-| 取消 AgentRun | 向后端发起业务取消请求 |
+**取消 SSE 订阅，不等于取消后台 Agent Run。**
 
 例如：
 
 ```text
-前端调用 controller.abort()
-          |
-          v
-SSE HTTP 请求被取消
-          |
-          v
-前端停止接收事件
-
-但后端 AgentRun 可能仍然是 running
+用户关闭页面
+    ↓
+AbortController.abort()
+    ↓
+浏览器停止接收 SSE
+    ↓
+服务端检测到客户端断开
+    ↓
+后台 Agent Run 继续执行
 ```
 
-如果用户确实希望取消后台任务，必须调用后端的取消接口。
+如果用户真正想取消 Agent Run，需要调用独立的 Run 取消 API。
 
-**取消网络连接不等于取消后台业务任务。**
+因此：
 
-#### 10.6.9 close()：为什么必须幂等？
+| 操作                    | 作用                    |
+| ----------------------- | ----------------------- |
+| AbortController.abort() | 取消当前 HTTP 请求      |
+| reader.cancel()         | 取消当前流读取          |
+| Run Cancel API          | 请求取消后台 Agent 执行 |
 
-一个 SSE 订阅通常涉及多种资源：
+这三个操作不能混淆。
 
-- HTTP 请求。
-- AbortController。
-- ReadableStream Reader。
-- Parser 缓冲区。
-- 重试等待任务。
-- 事件回调。
+#### 10.6.11 close() 幂等与资源生命周期
 
-如果取消订阅时没有正确清理，就可能产生资源泄漏。
+SSE Client 可能在多个地方触发关闭：
 
-因此，订阅对象需要提供统一的 `close()` 方法。
+- React 组件卸载。
+- 用户主动取消订阅。
+- 外部 AbortSignal 触发。
+- 连接发生不可恢复错误。
+- 重连管理器决定停止重试。
 
-而且这个方法应该是幂等的。
+因此 `close()` 必须是幂等的。
 
-幂等意味着重复执行不会产生额外副作用。
+幂等意味着：
 
-例如：
+```ts
+client.close()
+client.close()
+client.close()
+```
 
-```typescript
-let closed = false
+重复调用不会造成额外副作用，也不会抛出不应该出现的资源释放错误。
 
+典型结构：
+
+```ts
 function close() {
   if (closed) {
     return
   }
 
   closed = true
-  controller.abort()
+
+  abortController.abort()
 }
 ```
 
-无论调用多少次：
+实际实现还需要考虑：
 
-```typescript
-subscription.close()
-subscription.close()
-subscription.close()
+- 当前 Fetch 请求。
+- 当前 ReadableStream Reader。
+- 正在等待的重试定时器。
+- 正在执行的重连任务。
+- Parser 内部缓冲区。
+
+不能只关闭 HTTP 请求，却让重试等待继续运行。
+
+#### 10.6.12 Reader 资源释放
+
+通过：
+
+```ts
+const reader = response.body?.getReader()
 ```
 
-都只会执行一次真正的关闭操作。
+获取 Reader 后，需要正确释放资源。
 
-实际项目还需要处理 Reader、等待中的重试任务和其他异步资源。
+常见操作：
 
-#### 10.6.10 Reader 的取消与释放
-
-读取 SSE 响应时：
-
-```typescript
-const reader = response.body.getReader()
-```
-
-结束订阅时，需要考虑：
-
-```typescript
+```ts
 await reader.cancel()
 reader.releaseLock()
 ```
 
-两者的作用不同：
+二者职责不同：
 
-| 操作                   | 作用                             |
-| ---------------------- | -------------------------------- |
-| `reader.cancel()`      | 请求取消底层可读流，停止继续读取 |
-| `reader.releaseLock()` | 释放 Reader 对流的锁定           |
+| 方法          | 作用                 |
+| ------------- | -------------------- |
+| cancel()      | 请求取消流的读取     |
+| releaseLock() | 释放 Reader 对流的锁 |
 
-不能把两者理解为同一个操作。
+需要特别注意：
 
-此外，如果 Reader 正在等待 `read()`，取消流程也必须妥善处理这个异步操作。
+- `cancel()` 可能返回 Promise。
+- `releaseLock()` 不应在仍有未完成读取操作时随意调用。
+- 资源清理需要放在适当的 `finally` 生命周期中。
+- 已经关闭的 Reader 需要避免重复执行不安全的操作。
 
-对于已经释放锁的 Reader，不能继续使用它读取数据。
+典型结构：
 
-#### 10.6.11 取消重试等待
+```ts
+let reader: ReadableStreamDefaultReader<Uint8Array> | null = null
 
-假设 SSE 连接失败，客户端准备等待 8 秒后重试。
+try {
+  reader = response.body?.getReader() ?? null
 
-但用户在第 2 秒就离开了页面。
+  if (!reader) {
+    throw new Error('Response body is unavailable')
+  }
 
-如果重试等待不可取消，8 秒后仍可能执行一次没有意义的连接请求。
+  while (true) {
+    const { value, done } = await reader.read()
 
-因此，重试等待本身也需要支持取消。
+    if (done) {
+      break
+    }
 
-例如：
+    // 增量解码和解析
+  }
+} finally {
+  if (reader) {
+    try {
+      await reader.cancel()
+    } catch {
+      // 流可能已经结束或取消
+    }
 
-```typescript
-function sleep(
+    try {
+      reader.releaseLock()
+    } catch {
+      // Reader 可能已经释放
+    }
+  }
+}
+```
+
+这段代码用于说明资源释放原则，实际项目需要结合正常结束、Abort 和 Reader 当前状态进行处理。
+
+#### 10.6.13 可取消的重试等待
+
+重连等待也属于订阅生命周期的一部分。
+
+假设客户端已经决定等待 8 秒后重连：
+
+```text
+连接失败
+    ↓
+等待 8 秒
+    ↓
+重新建立连接
+```
+
+如果用户在等待的第 2 秒关闭页面，就不应该继续等待剩余 6 秒后再发起请求。
+
+因此重试等待必须支持取消。
+
+可以使用 AbortSignal：
+
+```ts
+function wait(
   ms: number,
   signal: AbortSignal,
 ): Promise<void> {
   return new Promise((resolve, reject) => {
     if (signal.aborted) {
-      reject(
-        new DOMException('Aborted', 'AbortError'),
-      )
+      reject(new DOMException(
+        'Aborted',
+        'AbortError',
+      ))
       return
     }
 
     const timer = setTimeout(() => {
-      signal.removeEventListener('abort', onAbort)
+      cleanup()
       resolve()
     }, ms)
 
-    function onAbort() {
+    const onAbort = () => {
       clearTimeout(timer)
-      signal.removeEventListener('abort', onAbort)
+      cleanup()
 
-      reject(
-        new DOMException('Aborted', 'AbortError'),
-      )
+      reject(new DOMException(
+        'Aborted',
+        'AbortError',
+      ))
+    }
+
+    const cleanup = () => {
+      signal.removeEventListener('abort', onAbort)
     }
 
     signal.addEventListener('abort', onAbort, {
@@ -13942,83 +14651,689 @@ function sleep(
 }
 ```
 
-这段代码展示了可取消等待的基本原理。
+核心要求：
 
-完整实现还需要统一处理 `AbortError`，避免把主动取消错误地当成网络故障并触发重试。
+1. 等待开始前检查是否已经取消。
+2. 等待过程中监听 AbortSignal。
+3. 取消时清理定时器。
+4. 移除事件监听。
+5. 取消后不能再发起下一次连接。
 
-#### 10.6.12 SSE Client 的连接生命周期
+这样才能保证整个订阅生命周期真正可控。
 
-综合以上内容，SSE Client 的生命周期可以表示为：
+#### 10.6.14 SSE 连接状态机
+
+客户端需要明确自己的连接状态，而不是只维护一个简单的 `connected` 布尔值。
+
+例如：
 
 ```mermaid
 stateDiagram-v2
-    [*] --> connecting
-    connecting --> connected: HTTP 连接成功
-    connected --> connected: 收到事件
-    connected --> waiting_retry: 连接异常
-    waiting_retry --> connecting: 等待结束
-    connecting --> failed: 达到重试上限
-    connected --> closed: 主动关闭
-    waiting_retry --> closed: 取消等待
-    connecting --> closed: 取消连接
-    failed --> [*]
-    closed --> [*]
+    [*] --> Connecting
+
+    Connecting --> Connected: HTTP连接成功
+    Connecting --> WaitingRetry: 可重试错误
+    Connecting --> Failed: 不可重试错误
+
+    Connected --> WaitingRetry: 意外断开
+    Connected --> Completed: 收到completed
+    Connected --> Failed: 收到failed
+    Connected --> Cancelled: 收到cancelled
+
+    WaitingRetry --> Connecting: 等待结束
+    WaitingRetry --> Closed: 主动关闭
+
+    Connecting --> Closed: 主动关闭
+    Connected --> Closed: 主动关闭
+
+    Completed --> Closed
+    Failed --> Closed
+    Cancelled --> Closed
 ```
 
-这些状态描述的是 SSE 连接生命周期，而不是 AgentRun 的业务状态。
+可以将状态划分为：
 
-| 连接状态      | 含义                     |
-| ------------- | ------------------------ |
-| connecting    | 正在建立连接             |
-| connected     | 连接正常接收事件         |
-| waiting_retry | 连接失败，等待下一次重试 |
-| failed        | 不可恢复或达到重试上限   |
-| closed        | 主动关闭，生命周期结束   |
+| 状态          | 含义             |
+| ------------- | ---------------- |
+| connecting    | 正在建立连接     |
+| connected     | SSE 连接正常     |
+| waiting_retry | 正在等待重连     |
+| completed     | Run 已完成       |
+| failed        | Run 执行失败     |
+| cancelled     | Run 已取消       |
+| closed        | 客户端订阅已关闭 |
 
-尤其要注意：
+需要注意，实际实现中可以根据项目需求合并或细化状态，但必须保证语义明确。
 
-AgentRun 的 `running` 和 SSE 的 `connected` 是两个不同维度。
+#### 10.6.15 连接状态与 Run 业务状态分离
 
-AgentRun 可能处于 `running`，但 SSE 暂时处于 `waiting_retry`。
+这是整个 SSE 客户端设计最重要的原则之一。
 
-这并不意味着 AgentRun 执行失败。
+例如：
 
-#### 10.6.13 本节核心总结
+```text
+SSE:
+connected → waiting_retry → connected
 
-本节需要掌握以下原则：
+Run:
+queued → running → completed
+```
 
-1. SSE 网络断开后需要自动重连。
-2. 重连不等于重新创建 AgentRun。
-3. 指数退避用于避免重试风暴。
-4. 稳定连接后可以重置连续失败计数。
-5. 401、403、404 等错误不能盲目重试。
-6. 429 应考虑 Retry-After。
-7. AbortController 用于取消前端异步操作。
-8. 取消 SSE 订阅不等于取消 AgentRun。
-9. `close()` 应当幂等。
-10. Reader、重试等待和其他异步资源都需要正确清理。
-11. SSE 连接状态与 AgentRun 业务状态必须分开管理。
+SSE 连接可以反复断开和恢复，但 Run 可能始终处于 running。
 
-#### 10.6.14 面试表达
+因此不能用连接状态直接覆盖 Run 状态。
 
-**问题：SSE 连接断开后，如何避免大量客户端同时重连？**
+正确设计应该分别管理：
+
+```ts
+interface SSEConnectionState {
+  status:
+    | 'connecting'
+    | 'connected'
+    | 'waiting_retry'
+    | 'closed'
+}
+
+interface AgentRunState {
+  status:
+    | 'queued'
+    | 'running'
+    | 'completed'
+    | 'failed'
+    | 'cancelled'
+}
+```
+
+二者之间通过 RunEvent 建立联系，但不能合并成一个状态字段。
+
+#### 10.6.16 SSE 客户端完整工作流程
+
+```mermaid
+flowchart TD
+    A["创建 SSE Client"] --> B["建立 Fetch 连接"]
+    B --> C{"HTTP 是否成功？"}
+
+    C -- 否 --> D{"是否可重试？"}
+    D -- 否 --> E["结束并报告错误"]
+    D -- 是 --> F["计算退避时间"]
+    F --> G["可取消等待"]
+    G --> B
+
+    C -- 是 --> H["获取 ReadableStream"]
+    H --> I["reader.read"]
+    I --> J["TextDecoder"]
+    J --> K["SSE Parser"]
+    K --> L["JSON 解析"]
+    L --> M["运行时校验"]
+    M --> N{"Run ID 匹配？"}
+
+    N -- 否 --> I
+    N -- 是 --> O["调用 onEvent"]
+    O --> P["推进 restoreCursor"]
+    P --> Q{"是否收到终态？"}
+
+    Q -- 是 --> R["正常结束"]
+    Q -- 否 --> I
+
+    I --> S{"流意外结束？"}
+    S -- 是 --> F
+    S -- 否 --> R
+```
+
+这个流程体现了客户端的完整职责：
+
+- 连接管理。
+- 增量读取。
+- 协议解析。
+- 业务校验。
+- 游标恢复。
+- 异常重连。
+- 资源释放。
+
+#### 10.6.17 企业级 SSE 客户端测试重点
+
+SSE 客户端测试不能只测试正常连接。
+
+需要覆盖协议、网络、业务和资源生命周期。
+
+| 测试类别    | 重点场景                     |
+| ----------- | ---------------------------- |
+| 增量读取    | 一个事件跨多个 chunk         |
+| UTF-8       | 中文字符跨 chunk             |
+| SSE 协议    | LF、CRLF、CR                 |
+| CRLF 边界   | CR 与 LF 分别位于两个 chunk  |
+| 多行数据    | 多个 data 字段               |
+| 注释        | 心跳不进入业务事件           |
+| ID          | 继承、重置、非法 ID          |
+| JSON        | 非法 JSON                    |
+| 运行时校验  | 字段类型错误、非法事件类型   |
+| Run 隔离    | 其他 Run 的事件被拒绝        |
+| 恢复游标    | 只有成功交付后才推进         |
+| 重连        | 指数退避、最大次数           |
+| 稳定连接    | 稳定 10 秒后重置连续失败次数 |
+| HTTP        | 401、403、404、429、5xx      |
+| Retry-After | 秒数和 HTTP 日期             |
+| 连接结束    | 未收到终态时触发重连         |
+| 主动关闭    | AbortController 取消请求     |
+| Reader      | cancel 和 releaseLock        |
+| 重试等待    | 等待过程中取消               |
+| 幂等性      | close 重复调用               |
+
+项目中还需要特别关注测试环境：
+
+- Node.js 版本。
+- Vitest。
+- jsdom。
+- ReadableStream。
+- TextDecoder。
+- AbortController。
+
+测试环境提供的 Web API 与浏览器真实运行环境可能存在差异，因此需要区分项目逻辑问题和测试运行时兼容问题。
+
+#### 10.6.18 面试总结
+
+面试官问：你们如何实现可靠的 SSE 客户端？
 
 可以这样回答：
 
-> 我们使用指数退避策略，随着连续失败次数增加，逐步延长重试间隔，并设置最大等待时间。
->
-> 同时可以加入随机抖动，避免大量客户端在相同时间重新连接。
->
-> 对于 HTTP 429，我们会解析 Retry-After，并对等待时间设置合理的上下限。
->
-> 连接稳定后，再重置连续失败计数。
+我们使用 Fetch 和 ReadableStream 实现 SSE 客户端，通过 TextDecoder 进行 UTF-8 增量解码，再由独立的 SSE Parser 处理跨 chunk 的协议解析。
 
-**问题：AbortController.abort() 是否等于取消 AgentRun？**
+Parser 支持 LF、CRLF、CR、多行 data、事件 ID 和注释心跳等协议细节。
+
+解析完成后，客户端不会直接信任 JSON，而是进行运行时结构校验和 Run ID 隔离。只有合法事件成功交付给上层业务后，才推进恢复游标。
+
+连接可靠性方面，我们实现了指数退避、随机抖动、最大重试次数、稳定连接后的连续失败计数重置，以及 HTTP 错误分类和 Retry-After 处理。
+
+资源管理方面，通过 AbortController 取消请求，通过 Reader cancel 和 releaseLock 释放流资源，并保证 close 幂等、重试等待可取消。
+
+另外，我们严格区分 SSE 连接状态和 Agent Run 业务状态。客户端断开不代表后台 Run 取消，只有收到明确终态事件才能确认 Run 已结束。
+
+### 10.7 React Run 页面
+
+#### 10.7.1 React Run 页面要解决什么问题？
+
+Run 页面负责将后端 Agent 执行过程转化为可观察、可交互的前端界面。
+
+核心能力：
+
+1. 创建 Run。
+2. 展示 Run 状态。
+3. 订阅 SSE 实时事件。
+4. 展示 Step、Tool 执行时间线。
+5. 支持断线恢复。
+6. 支持取消、重试等操作。
+7. 管理多个 Run 的独立状态。
+
+整体数据流：
+
+```mermaid
+flowchart TD
+    A[用户提交任务] --> B[创建 Run API]
+    B --> C[获取 Run ID]
+    C --> D[初始化 Run 页面状态]
+    D --> E[SSE 订阅]
+    E --> F[接收 RunEvent]
+    F --> G[校验事件]
+    G --> H[更新对应 Run 时间线]
+    H --> I[React 渲染]
+    E --> J[连接断开]
+    J --> K[重连与游标恢复]
+    K --> E
+```
+
+#### 10.7.2 前端状态分层
+
+不要把所有状态塞进一个组件。
+
+建议分为三层：
+
+| 层级            | 职责                                        |
+| --------------- | ------------------------------------------- |
+| Run 状态        | Run ID、业务状态、创建时间、错误信息        |
+| Timeline 状态   | RunEvent 列表、seq、Step、Tool              |
+| Connection 状态 | connecting、connected、reconnecting、closed |
+
+特别注意：
+
+**连接状态不等于 Run 业务状态。**
+
+SSE 断开不意味着 Agent 执行失败。
+
+#### 10.7.3 多 Run 状态隔离
+
+一个页面可能同时展示多个 Run。
+
+推荐使用 Map：
+
+```ts
+type RunStore = Map<string, RunViewState>
+
+interface RunViewState {
+  runId: string
+  status: RunStatus
+  events: RunEvent[]
+  connectionStatus: ConnectionStatus
+  lastSeq: number
+}
+```
+
+核心规则：
+
+- 使用 `run_id` 隔离不同 Run。
+- 不允许不同 Run 的事件混入同一时间线。
+- 每个 Run 独立管理 SSE 订阅。
+- 每个 Run 独立维护恢复游标。
+
+#### 10.7.4 RunEvent 状态更新
+
+收到 SSE 事件后：
+
+```ts
+function applyRunEvent(
+  state: RunViewState,
+  event: RunEvent,
+): RunViewState {
+  if (event.run_id !== state.runId) {
+    return state
+  }
+
+  if (event.seq <= state.lastSeq) {
+    return state
+  }
+
+  return {
+    ...state,
+    events: [...state.events, event],
+    lastSeq: event.seq,
+  }
+}
+```
+
+核心原则：
+
+1. 校验 `run_id`。
+2. 使用 `seq` 处理重复事件。
+3. 保证事件顺序。
+4. 只有成功应用事件后才推进游标。
+
+注意：上面是顺序事件到达时的简化实现。如果需要支持乱序事件，应进一步设计缓冲和连续序号推进机制。
+
+#### 10.7.5 React 组件职责
+
+建议组件划分：
+
+```text
+RunPage
+├── RunList
+├── RunDetail
+│   ├── RunHeader
+│   ├── RunStatus
+│   ├── RunTimeline
+│   │   ├── StepEventItem
+│   │   └── ToolEventItem
+│   └── RunActions
+└── ConnectionIndicator
+```
+
+职责：
+
+| 组件                | 职责               |
+| ------------------- | ------------------ |
+| RunPage             | 页面组织与状态协调 |
+| RunList             | Run 列表           |
+| RunDetail           | 单个 Run 详情      |
+| RunHeader           | Run 基础信息       |
+| RunTimeline         | 事件时间线         |
+| StepEventItem       | Step 展示          |
+| ToolEventItem       | Tool 展示          |
+| RunActions          | 运行操作           |
+| ConnectionIndicator | SSE 连接状态       |
+
+#### 10.7.6 SSE 订阅生命周期
+
+React Effect 负责订阅与清理：
+
+```tsx
+useEffect(() => {
+  const client = createRunEventClient({
+    runId,
+    afterSeq,
+    onEvent: handleEvent,
+  })
+
+  client.start()
+
+  return () => {
+    client.close()
+  }
+}, [runId])
+```
+
+实际实现还需要处理：
+
+- runId 变化时关闭旧订阅。
+- 组件卸载时关闭订阅。
+- 避免旧订阅回调更新新 Run。
+- 防止重复创建连接。
+- 避免 Effect 重执行造成资源泄漏。
+
+**重要：关闭 SSE 只代表取消前端订阅，不代表取消后台 AgentRun。**
+
+#### 10.7.7 防止旧订阅污染新状态
+
+React 页面可能发生订阅竞态：
+
+```text
+订阅 Run A
+    ↓
+切换到 Run B
+    ↓
+关闭 A，启动 B
+    ↓
+A 的旧回调迟到
+    ↓
+错误更新当前页面
+```
+
+可以使用 generation 守卫：
+
+```ts
+const generations = useRef(
+  new Map<string, number>()
+)
+
+function nextGeneration(entryId: string) {
+  const next =
+    (generations.current.get(entryId) ?? 0) + 1
+
+  generations.current.set(entryId, next)
+
+  return next
+}
+```
+
+每次创建订阅时记录 generation，回调执行前检查是否仍然有效。
+
+```ts
+if (
+  generations.current.get(entryId) !== generation
+) {
+  return
+}
+```
+
+作用：防止旧连接的迟到事件污染当前状态。
+
+#### 10.7.8 创建 Run 与重复提交
+
+前端需要防止重复提交。
+
+推荐：
+
+- 使用同步提交守卫。
+- 请求期间禁用提交操作。
+- 为一次逻辑创建请求生成稳定的幂等键。
+- 网络重试时复用同一个幂等键。
+- 用户明确发起新的任务时生成新的幂等键。
+
+注意：
+
+按钮 loading 只是 UI 防护，不能代替服务端幂等机制。
+
+#### 10.7.9 Run 终态处理
+
+终态包括：
+
+- COMPLETED
+- FAILED
+- CANCELLED
+
+终态事件到达后：
+
+1. 更新 Run 业务状态。
+2. 停止不再需要的 SSE 重连。
+3. 保留最终时间线。
+4. 展示最终结果或错误。
+5. 释放订阅资源。
+
+不能仅因为连接断开就认定 Run 已经终止。
+
+#### 10.7.10 React StrictMode 与重复 Effect
+
+开发环境 StrictMode 可能触发 Effect 的额外执行与清理。
+
+因此：
+
+- `close()` 必须幂等。
+- 订阅初始化必须可重复执行。
+- 旧订阅必须正确释放。
+- 不能依赖 Effect 只执行一次。
+- 不能通过关闭 StrictMode 掩盖资源管理问题。
+
+#### 10.7.11 测试重点
+
+| 场景         | 验收目标               |
+| ------------ | ---------------------- |
+| 创建 Run     | 成功展示 Run ID        |
+| 连续点击提交 | 不产生意外重复 Run     |
+| 多 Run 并行  | 事件相互隔离           |
+| 重复事件     | 不重复展示             |
+| 旧 seq 事件  | 不覆盖新状态           |
+| SSE 断开     | 正确显示重连状态       |
+| Run 切换     | 旧订阅被清理           |
+| 组件卸载     | 不残留连接             |
+| 旧回调迟到   | 不污染新状态           |
+| Run 终态     | 停止重连并展示最终状态 |
+| StrictMode   | 不产生资源泄漏         |
+
+#### 10.7.12 面试总结
+
+React Run 页面不是简单的 SSE 展示组件，而是一个管理异步任务状态的前端系统。
+
+核心设计包括：
+
+1. Run、Timeline、Connection 三层状态分离。
+2. 通过 run_id 隔离多个 Run。
+3. 使用 seq 保证事件去重和顺序。
+4. 通过 generation 守卫处理旧订阅竞态。
+5. 使用 Effect 管理订阅生命周期。
+6. 通过幂等键避免重复创建任务。
+7. 区分前端连接生命周期和后台任务生命周期。
+
+### 10.8 前后端完整联调
+
+#### 10.8.1 本节目标：验证完整链路
+
+前面几节分别完成了 Run Event、事件持久化、Tool 事件、SSE 服务端、SSE 客户端可靠性和 React Run 页面。
+
+但各模块单独通过测试，不代表系统整体正确。
+
+本节要验证的是：
+
+**用户创建一个 Run 后，后端执行产生的事件能够可靠持久化、通过 SSE 传递到前端、正确更新页面，并且在断线、重连、终态等场景下保持一致。**
+
+#### 10.8.2 完整链路
+
+```mermaid
+sequenceDiagram
+    participant UI as React 页面
+    participant API as Run API
+    participant Worker as Agent Worker
+    participant DB as Database
+    participant SSE as SSE 服务
+    participant Client as SSE Client
+
+    UI->>API: 创建 Run（Idempotency-Key）
+    API->>DB: 创建 Run
+    API-->>UI: 返回 run_id
+    UI->>SSE: 订阅 Run 事件
+    Worker->>DB: 更新 Run 状态
+    Worker->>DB: 持久化 RunEvent
+    SSE->>DB: 按 seq 查询事件
+    SSE-->>Client: 推送 SSE
+    Client->>UI: 校验并交付事件
+    UI->>UI: 去重、排序、更新 Timeline
+    Worker->>DB: 持久化终态事件
+    SSE-->>Client: 推送终态事件
+    Client->>UI: 应用终态
+    UI->>UI: 展示最终状态
+```
+
+每一段都有独立的正确性要求，不能只看页面最终是否显示成功。
+
+#### 10.8.3 创建 Run：幂等与身份关联
+
+验证重点：
+
+- 创建请求携带幂等键。
+- 同一个幂等键重发，不应创建重复 Run。
+- 创建响应中的 `run_id` 必须成为后续订阅、事件归属和页面状态关联的依据。
+- 创建请求在途时，前端必须阻止同一创建操作重复提交。
+- 多个不同 Run 可以并行执行，不能因为创建保护而限制整个页面只能存在一个 Run。
+
+需要区分：
+
+| 标识              | 职责                     |
+| ----------------- | ------------------------ |
+| `idempotency_key` | 防止创建请求重复产生 Run |
+| `run_id`          | 标识一次 Run 执行        |
+| `seq`             | 标识 Run 内事件顺序      |
+| `step_id`         | 标识一个业务 Step        |
+| `tool_id`         | 标识一次 Tool 执行       |
+
+#### 10.8.4 事件持久化与 SSE 推送一致性
+
+核心原则：**数据库中的 RunEvent 是事件事实来源，SSE 是传输通道。**
+
+验证以下行为：
+
+1. Worker 产生事件后，事件先成功持久化。
+2. SSE 根据 `run_id` 和 `seq` 查询事件。
+3. SSE 只发送订阅游标之后的事件。
+4. 事件发送后，客户端才能将其视为已接收；业务游标则必须在事件成功应用后推进。
+5. 终态不能导致剩余事件被提前丢弃。
+6. SSE 连接断开，不应影响后台 Run 的执行。
+
+不要把 SSE 连接状态等同于 Run 执行状态。
+
+#### 10.8.5 前端事件应用与状态一致性
+
+前端至少维护三类独立状态：
+
+| 状态       | 表达内容                                       |
+| ---------- | ---------------------------------------------- |
+| Run 状态   | queued、running、completed、failed、cancelled  |
+| Timeline   | 已应用的 RunEvent                              |
+| Connection | connecting、connected、reconnecting、closed 等 |
+
+收到事件时：
+
+- 按 `run_id` 找到对应 Run。
+- 按 `seq` 去重和排序。
+- 校验事件结构及业务关联。
+- 成功应用后推进恢复游标。
+- 不允许旧订阅或旧 Run 的迟到事件污染当前状态。
+
+**事件游标不能提前推进。** 如果事件尚未成功校验、交付或应用，重连时就可能跳过它。
+
+#### 10.8.6 断线恢复与终态处理
+
+需要重点验证两种情况。
+
+**情况一：Run 执行期间断线**
+
+```text
+前端已应用 seq=5
+       |
+       v
+SSE 连接断开
+       |
+       v
+客户端使用 seq=5 重连
+       |
+       v
+服务端查询 seq > 5 的事件
+       |
+       v
+前端继续更新 Timeline
+```
+
+要求：
+
+- 使用已成功应用的最后一个 `seq` 恢复。
+- 服务端能够补发断线期间持久化的事件。
+- 重复事件不会重复应用。
+- 重连失败时按退避策略处理。
+- 超过重试上限后，连接状态明确反映失败。
+
+**情况二：Run 已经进入终态**
+
+```text
+Worker 持久化终态事件
+       |
+       v
+SSE 排空剩余事件
+       |
+       v
+前端应用终态事件
+       |
+       v
+停止订阅并释放资源
+```
+
+要求：
+
+- 不能只收到终态就丢弃前面尚未发送的事件。
+- 终态事件必须进入 Timeline。
+- 终态之后不应继续无限重连。
+- 关闭 SSE 不等于取消 Run。
+
+#### 10.8.7 异常场景验证矩阵
+
+| 场景                 | 预期结果                  |
+| -------------------- | ------------------------- |
+| 创建请求重复提交     | 不产生重复 Run            |
+| 创建请求超时后重发   | 通过幂等键避免重复创建    |
+| SSE 连接中断         | 后台 Run 继续执行         |
+| SSE 重连             | 从已应用游标恢复          |
+| 事件重复推送         | 前端去重                  |
+| 事件乱序到达         | 按 seq 处理，不破坏时间线 |
+| 收到其他 Run 的事件  | 不污染当前 Run            |
+| Run 进入终态         | 正确展示终态并停止订阅    |
+| 终态时仍有未发送事件 | 先排空事件再结束          |
+| 页面卸载             | 释放订阅和读取资源        |
+| 旧订阅迟到事件       | generation 守卫阻止污染   |
+| Detail 查询失败      | 不篡改已确认的 Run 终态   |
+
+注意：Detail 查询失败属于详情读取问题，不能反向推翻已经确认的 Run 终态。
+
+#### 10.8.8 联调测试分层
+
+建议按以下层次验收：
+
+| 层次         | 验证内容                                |
+| ------------ | --------------------------------------- |
+| 后端单元测试 | 状态转换、事件持久化、seq、attempt 守卫 |
+| SSE 服务测试 | 游标、认证、断开、心跳、终态排空        |
+| 前端单元测试 | Parser、重连、去重、排序、状态更新      |
+| API 集成测试 | 创建 Run、查询 Run、订阅事件            |
+| 端到端测试   | 创建到终态展示的完整流程                |
+| 故障注入测试 | 断线、重复事件、延迟响应、请求失败      |
+
+单元测试通过只能证明局部逻辑正确；端到端测试才能验证模块之间的契约是否一致。
+
+#### 10.8.9 面试表达
+
+如果面试官问：如何设计一个可靠的 Agent Run 实时执行页面？
 
 可以这样回答：
 
-> 不等于。AbortController 负责取消浏览器侧支持 AbortSignal 的异步操作，例如 SSE HTTP 请求。
+> 我会把 Run 执行状态和事件流分开建模。后端负责 Run 生命周期和事件持久化，事件使用 Run 内单调递增的 seq 保证顺序。SSE 只负责传输，不作为事件事实来源。
 >
-> AgentRun 是后端的业务任务，它的状态由后端业务逻辑管理。
+> 前端按 run_id 隔离状态，使用已成功应用的事件游标进行断线恢复，并通过 seq 去重和排序。订阅生命周期由组件统一管理，利用取消机制和 generation 守卫避免旧连接污染新状态。
 >
-> 如果用户需要取消后台任务，前端必须调用后端取消接口，由后端完成状态变更和事件持久化。
+> 最后通过端到端测试验证创建、执行、事件持久化、SSE 推送、前端应用、断线恢复和终态处理的完整链路。
+
+**本节核心结论：**
+
+可靠的实时 Agent 页面，不是建立一条 SSE 连接就结束了，而是要保证从后端事件事实到前端状态展示的整个链路可恢复、可验证、可控。
