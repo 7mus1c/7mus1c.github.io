@@ -5601,7 +5601,7 @@ LIMIT 5;
 
 近似索引在过滤条件下可能出现候选数量不足。较新的 pgvector 版本支持 iterative index scans，可以在部分场景下继续扫描以补足结果，但仍需根据实际版本和查询计划验证。
 
-### 本节核心总结
+#### 本节核心总结
 
 1. pgvector 让 PostgreSQL 支持向量存储和检索。
 2. 向量维度必须与 Embedding 模型匹配。
@@ -6449,3 +6449,3318 @@ RAG 依赖外部 Embedding Provider 和后台处理流程。
 14. 建立固定问答评估集和检索基线。
 
 **最终原则：RAG 不只是一个向量搜索功能，而是一套包含知识管理、检索、权限、Agent 集成、引用和评估的完整企业级系统。**
+
+
+
+### 工程补充：统一开发环境与进程管理
+
+#### 1. 为什么需要统一启动入口？
+
+随着 Agent 系统逐渐复杂，开发环境不再只有前端和后端。
+
+一个完整的本地开发环境可能包含：
+
+- PostgreSQL：业务数据和向量数据。
+- Redis：消息队列或任务调度。
+- FastAPI：HTTP API。
+- React：前端页面。
+- Knowledge Worker：知识文档摄取。
+- Agent Run Worker：后台 Agent 执行。
+
+如果每次都手动打开多个终端、逐个执行启动命令，很容易遗漏依赖或启动错误的 Worker。
+
+因此需要统一的开发环境编排入口。
+
+#### 2. 统一启动不等于业务耦合
+
+统一启动工具只负责管理进程生命周期，不应该把所有服务合并成一个进程。
+
+推荐结构：
+
+```
+开发启动入口
+    │
+    ├── PostgreSQL
+    ├── Redis
+    ├── FastAPI
+    ├── React
+    ├── Knowledge Worker
+    └── Agent Run Worker
+```
+
+每个服务仍然独立运行、独立重启、独立记录日志。
+
+#### 3. 进程管理需要关注什么？
+
+重点是四件事：
+
+1. **启动顺序**：先启动基础设施，再启动依赖它们的应用。
+2. **健康检查**：不能只判断进程存在，还要判断服务是否真正可用。
+3. **进程回收**：停止主启动器时，必须回收它创建的子进程。
+4. **故障传播**：关键 Worker 异常退出时，启动器应该能够发现并报告。
+
+#### 4. Docker Compose 与 Make 的职责
+
+- Docker Compose：管理数据库、Redis 等基础设施容器。
+- Make：提供统一命令入口。
+- 启动脚本：管理本地前后端和 Worker 进程。
+
+三者职责不同，不应该混为一谈。
+
+#### 5. 本项目的最终使用体验
+
+```
+make dev
+make dev-status
+make dev-logs
+make dev-down
+```
+
+记住：
+
+**统一管理开发环境，不代表把所有服务变成一个服务；而是让多个独立服务拥有统一的生命周期管理入口。**
+
+
+
+## 14. LangGraph Checkpoint 与恢复
+
+### 14.1 Checkpoint 基础与恢复语义
+
+#### 14.1.1 Checkpoint 是什么？
+
+Checkpoint 是 LangGraph 在图执行过程中持久化的状态快照。
+
+它保存的是 Graph State，而不只是日志。
+
+核心价值：
+
+- 执行状态持久化。
+- 服务重启后恢复执行。
+- 支持同一会话的多轮交互。
+- 支持历史状态回溯。
+- 为人工审批、中断恢复提供基础。
+
+#### 14.1.2 Checkpoint 保存什么？
+
+典型 Checkpoint 包含：
+
+| 内容             | 作用                          |
+| ---------------- | ----------------------------- |
+| channel_values   | 当前 Graph State 中各字段的值 |
+| channel_versions | State Channel 的版本信息      |
+| versions_seen    | 节点已观察到的版本            |
+| pending_sends    | 待处理的节点发送任务          |
+| metadata         | 执行阶段、来源等元信息        |
+
+注意：Checkpoint 保存的是图执行状态，不等于保存整个业务数据库。
+
+订单、退款、审批等业务事实仍应由业务数据库负责持久化。
+
+#### 14.1.3 thread_id 的作用
+
+`thread_id` 是 LangGraph Checkpoint 的核心定位标识。
+
+它用于区分不同的执行线程，使 Checkpointer 能够找到对应线程的历史状态。
+
+示例：
+
+```python
+config = {
+    "configurable": {
+        "thread_id": "conversation-123"
+    }
+}
+
+result = graph.invoke(
+    {"messages": [("user", "查询退款进度")]},
+    config=config,
+)
+```
+
+同一个 `thread_id` 可以持续追加交互并延续历史状态。
+
+不同 `thread_id` 对应不同的执行上下文。
+
+注意区分：
+
+- `thread_id`：LangGraph 执行线程标识。
+- `checkpoint_id`：某个具体 Checkpoint 的标识。
+- `checkpoint_ns`：Checkpoint 命名空间，用于区分子图等执行范围。
+- `run_id`：业务系统中的一次 Agent Run 标识。
+
+不要直接把这些标识混为一谈。
+
+#### 14.1.4 Checkpoint 与恢复
+
+假设一个图执行流程：
+
+```text
+START
+  ↓
+理解用户意图
+  ↓
+查询订单
+  ↓
+判断退款条件
+  ↓
+执行退款
+  ↓
+END
+```
+
+如果执行到查询订单之后，Checkpoint 已成功保存，此时服务崩溃。
+
+恢复时，LangGraph 可以利用已保存的状态继续执行，而不必简单地从头重新开始。
+
+但需要注意：
+
+Checkpoint 只记录已经持久化的图状态。
+
+如果某个节点执行了外部操作，却在 Checkpoint 保存之前发生故障，那么恢复时可能再次执行该节点。
+
+因此，不能把 Checkpoint 当作外部副作用的 exactly-once 保证。
+
+#### 14.1.5 Checkpoint 与业务幂等
+
+例如退款节点：
+
+```python
+async def refund_node(state):
+    refund_id = state["refund_id"]
+
+    return await refund_service.execute(
+        refund_id=refund_id,
+        idempotency_key=f"refund:{refund_id}",
+    )
+```
+
+这里真正防止重复退款的不是 Checkpoint，而是业务层幂等机制。
+
+需要结合：
+
+- 稳定的业务幂等键。
+- 数据库唯一约束。
+- 退款状态机。
+- 外部接口幂等支持。
+- 必要时使用 Outbox 等可靠投递机制。
+
+#### 14.1.6 Checkpoint 与 Agent Run 的职责边界
+
+在当前项目中，两者不能互相替代。
+
+| 模块          | 职责                           |
+| ------------- | ------------------------------ |
+| Agent Run     | 业务级执行实例与生命周期       |
+| RunEvent      | 面向前端展示的执行事件         |
+| Checkpoint    | LangGraph 内部执行状态持久化   |
+| thread_id     | 定位 LangGraph 执行线程        |
+| checkpoint_id | 定位某次状态快照               |
+| 业务数据库    | 保存订单、退款、审批等业务事实 |
+
+**核心原则：Checkpoint 管执行恢复，业务数据库管业务事实，RunEvent 管执行可观测性。**
+
+#### 14.1.7 本节结论
+
+1. Checkpoint 保存 Graph State，不只是日志。
+2. `thread_id` 用于定位执行线程。
+3. Checkpoint 支持恢复，但不保证外部副作用只执行一次。
+4. 外部副作用必须依赖业务幂等和持久化状态保护。
+5. Checkpoint、Agent Run、RunEvent 各自承担不同职责。
+
+
+
+### 14.2 Checkpointer 类型、PostgreSQL 持久化与生产环境选型
+
+#### 14.2.1 Checkpointer 的职责
+
+Checkpointer 是 LangGraph 提供的状态持久化机制。
+
+它负责：
+
+- 保存 Graph State。
+- 根据 `thread_id` 管理执行线程。
+- 保存不同执行节点之间的状态快照。
+- 支持中断后恢复、人工介入后继续执行。
+- 支持查看历史 Checkpoint 和回溯状态。
+
+它不负责：
+
+- 管理业务 Run 生命周期。
+- 保证外部 API 调用 exactly-once。
+- 自动保证业务表与 Checkpoint 原子一致。
+- 替代业务数据库中的订单、退款、审批等事实记录。
+
+#### 14.2.2 MemorySaver：内存 Checkpointer
+
+MemorySaver 将 Checkpoint 保存在进程内存中。
+
+优点：
+
+- 不需要额外数据库。
+- 启动简单。
+- 适合本地开发、单元测试和快速验证 Graph 逻辑。
+
+缺点：
+
+- 进程重启后数据丢失。
+- 无法可靠支持跨进程恢复。
+- 多 Worker 各自拥有独立内存，无法天然共享状态。
+- 不适合生产环境的持久化执行。
+
+**结论：MemorySaver 适合开发测试，不适合生产运行。**
+
+#### 14.2.3 PostgreSQL Checkpointer
+
+LangGraph 提供 PostgreSQL Checkpointer，用于将执行状态持久化到 PostgreSQL。
+
+典型使用方式：
+
+```python
+from langgraph.checkpoint.postgres.aio import AsyncPostgresSaver
+
+async with AsyncPostgresSaver.from_conn_string(
+    DATABASE_URL
+) as checkpointer:
+    await checkpointer.setup()
+
+    graph = builder.compile(
+        checkpointer=checkpointer
+    )
+```
+
+实际项目应根据所安装的 LangGraph 版本确认 API 和依赖版本。
+
+生产环境需要关注：
+
+- Checkpoint 表结构初始化。
+- 数据库连接池和连接生命周期。
+- 多 Worker 共享同一持久化存储。
+- 数据保留、清理和容量控制。
+- 数据库备份与恢复。
+- Checkpoint 数据的访问权限和敏感信息保护。
+
+#### 14.2.4 thread_id 与 Agent Run 的映射
+
+当前项目已经有 Agent Run 业务模型。
+
+建议明确区分：
+
+| 标识            | 职责                     |
+| --------------- | ------------------------ |
+| `run_id`        | 业务执行实例 ID          |
+| `thread_id`     | LangGraph 执行线程 ID    |
+| `checkpoint_id` | 某次具体状态快照 ID      |
+| `checkpoint_ns` | Graph 子图或执行命名空间 |
+
+对于当前项目，一个实用的首期设计是：
+
+```python
+config = {
+    "configurable": {
+        "thread_id": str(run.id)
+    }
+}
+```
+
+即一个 Agent Run 对应一个 LangGraph thread。
+
+注意：这是一种项目映射约定，不是 LangGraph 强制要求。将来如果一个业务 Run 需要多个独立 Graph 执行线程，可以再扩展映射关系。
+
+#### 14.2.5 同一个 PostgreSQL 不等于原子一致
+
+这是生产环境最容易误判的地方。
+
+即使以下数据都存放在同一个 PostgreSQL：
+
+- Agent Run
+- RunEvent
+- 业务订单和退款
+- LangGraph Checkpoint
+
+也不代表它们自动处于同一个数据库事务。
+
+例如：
+
+1. Graph 执行退款节点。
+2. 退款业务表提交成功。
+3. Graph Checkpoint 保存失败。
+4. Worker 崩溃。
+5. 恢复时重新执行退款节点。
+
+因此，不能依赖 Checkpoint 避免重复业务操作。
+
+必须继续使用：
+
+- 稳定的业务幂等键。
+- 数据库唯一约束。
+- 业务状态机。
+- 外部 API 幂等能力。
+- Outbox 等可靠消息机制。
+
+#### 14.2.6 当前项目的推荐架构
+
+```text
+Agent Run
+   |
+   | run_id
+   v
+LangGraph
+   |
+   | thread_id = run_id
+   v
+PostgreSQL Checkpointer
+   |
+   v
+Checkpoint 持久化
+
+另外：
+
+Agent Run / RunEvent
+   |
+   v
+业务 PostgreSQL
+
+订单 / 退款 / 审批
+   |
+   v
+业务事务与幂等保护
+```
+
+各层职责：
+
+- Agent Run：业务执行生命周期。
+- LangGraph Checkpointer：Graph 内部状态恢复。
+- RunEvent：执行过程展示和事件追踪。
+- 业务数据库：业务事实和状态。
+- 幂等机制：防止恢复执行造成重复副作用。
+
+#### 14.2.7 本节核心结论
+
+1. MemorySaver 适合开发和测试。
+2. PostgreSQL Checkpointer 适合生产持久化。
+3. 多 Worker 必须共享持久化 Checkpoint 存储。
+4. `thread_id` 是恢复执行线程的关键标识。
+5. `run_id` 与 `thread_id` 应明确映射。
+6. 同一个数据库不意味着 Checkpoint 与业务操作原子一致。
+7. Checkpoint 解决执行状态恢复，幂等机制解决业务副作用重复。
+
+
+
+### 14.3 Checkpoint 与 Agent Run 的生命周期集成
+
+#### 14.3.1 两套生命周期必须明确分工
+
+当前项目已经存在 Agent Run 生命周期：
+
+```text
+queued → running → completed
+                  → failed
+                  → cancelled
+                  → expired
+```
+
+接入 Checkpoint 后，不应该再创建一套独立的业务 Run 状态机。
+
+两者职责：
+
+| 模块         | 管理内容                       |
+| ------------ | ------------------------------ |
+| Agent Run    | 业务执行状态和生命周期         |
+| LangGraph    | Graph 内部节点执行与 State     |
+| Checkpointer | Graph State 快照持久化         |
+| RunEvent     | 执行过程事件                   |
+| Worker       | 执行调度、租约、恢复和异常处理 |
+
+**Agent Run 是业务执行的权威记录，Checkpoint 是恢复 Graph 执行的依据。**
+
+#### 14.3.2 Run 创建时建立 thread_id 映射
+
+建议首期采用：
+
+```python
+thread_id = str(run.id)
+
+config = {
+    "configurable": {
+        "thread_id": thread_id
+    }
+}
+```
+
+生命周期：
+
+1. 创建 Agent Run。
+2. 获得 `run_id`。
+3. 将 `run_id` 映射为 `thread_id`。
+4. Worker 加载 Run。
+5. 使用对应的 thread_id 执行 Graph。
+6. Checkpointer 自动保存 Graph State。
+
+同一个 Agent Run 恢复时必须使用原 thread_id。
+
+不能在 Worker 重启时重新生成 thread_id，否则就会创建一条新的 Graph 执行线程，无法找到原来的 Checkpoint。
+
+#### 14.3.3 首次执行与恢复执行
+
+首次执行：
+
+```python
+result = await graph.ainvoke(
+    initial_state,
+    config=config,
+)
+```
+
+恢复执行：
+
+```python
+result = await graph.ainvoke(
+    None,
+    config=config,
+)
+```
+
+这里展示的是普通状态恢复的基本形式。
+
+实际恢复还需要根据中断类型、Graph State 和业务状态决定是否传入新的输入。
+
+核心区别：
+
+- 首次执行：提供初始 State。
+- 恢复执行：使用已有 thread_id 加载持久化状态。
+- 人工审批后继续：可以向已有线程提供恢复输入。
+- 不允许通过重新创建 Graph 线程来冒充恢复。
+
+#### 14.3.4 Worker 崩溃后的恢复流程
+
+假设：
+
+1. Agent Run 已经进入 running。
+2. Graph 执行了若干节点。
+3. Checkpoint 已成功保存。
+4. Worker 突然崩溃。
+5. Run 租约过期。
+6. 另一个 Worker 重新领取该 Run。
+
+正确流程：
+
+```text
+Worker A
+   |
+   v
+执行 Graph
+   |
+   v
+保存 Checkpoint
+   |
+   v
+Worker 崩溃
+   |
+   v
+Run 租约过期
+   |
+   v
+Worker B 重新领取
+   |
+   v
+检查 Run 状态和租约
+   |
+   v
+使用原 thread_id
+   |
+   v
+恢复 Graph
+```
+
+必须注意：
+
+- 恢复前验证 Run 仍允许执行。
+- 验证 Worker 当前持有有效租约。
+- 使用原 thread_id。
+- 检查业务副作用是否已经完成。
+- 不允许旧 Worker 在租约失效后继续提交结果。
+
+#### 14.3.5 Checkpoint 与 Run 状态不一致怎么办？
+
+可能出现：
+
+| Agent Run | Checkpoint     | 处理                                        |
+| --------- | -------------- | ------------------------------------------- |
+| running   | 有可恢复状态   | 检查租约后恢复                              |
+| queued    | 无 Checkpoint  | 首次执行                                    |
+| completed | 仍有未完成状态 | 禁止重复执行，记录不一致                    |
+| failed    | 有 Checkpoint  | 按业务重试策略决定是否创建新 Run 或显式恢复 |
+| cancelled | 有 Checkpoint  | 禁止自动继续                                |
+| expired   | 有 Checkpoint  | 根据过期策略处理                            |
+
+最重要的原则：
+
+**不能仅凭 Checkpoint 判断业务 Run 是否可以继续执行。**
+
+例如 Run 已经 completed，但 Checkpoint 中仍存在待执行节点，不能因此重新执行 Graph。
+
+#### 14.3.6 租约与 Fencing Token 仍然有效
+
+Checkpoint 不会替代现有 Worker 的并发控制。
+
+假设：
+
+- Worker A 领取 Run，获得 fencing token = 10。
+- Worker A 执行期间租约过期。
+- Worker B 重新领取 Run，获得 fencing token = 11。
+- Worker A 恢复执行或迟到提交。
+
+Worker A 必须被拒绝。
+
+所有重要写入仍然需要校验：
+
+- Run 状态。
+- 当前租约所有者。
+- fencing token。
+- 必要时校验当前执行版本。
+
+Checkpoint 保存成功不代表 Worker 仍然拥有业务执行权。
+
+#### 14.3.7 本节核心结论
+
+1. Agent Run 是业务生命周期的权威记录。
+2. 一个 Run 首期映射一个 thread_id。
+3. Worker 恢复必须复用原 thread_id。
+4. Checkpoint 用于恢复 Graph State，不负责业务状态裁决。
+5. Run 终态不能因为 Checkpoint 尚有待执行任务而被重新打开。
+6. Worker 租约和 fencing token 不能因为接入 Checkpoint 而取消。
+7. 恢复执行必须考虑已经发生的业务副作用，避免重复退款、重复审批等操作。
+
+
+
+### 14.4 中断恢复、人工审批与 Command(resume)
+
+#### 14.4.1 interrupt() 的作用
+
+LangGraph 提供 `interrupt()`，允许 Graph 在执行过程中主动暂停。
+
+典型场景：
+
+- 退款金额超过自动审批阈值。
+- 需要人工确认退货申请。
+- 需要管理员批准高风险操作。
+- Agent 生成方案后，需要人工确认才能执行。
+
+基本流程：
+
+```text
+Graph 执行
+    |
+    v
+到达人工审批节点
+    |
+    v
+interrupt()
+    |
+    v
+保存 Checkpoint
+    |
+    v
+Graph 暂停
+    |
+    v
+等待人工审批
+    |
+    v
+Command(resume=...)
+    |
+    v
+恢复 Graph
+```
+
+`interrupt()` 不等于抛出异常，也不是结束整个 Agent Run。
+
+它表示 Graph 进入可恢复的中断状态。
+
+#### 14.4.2 interrupt() 基本用法
+
+```python
+from langgraph.types import interrupt
+
+async def approval_node(state):
+    decision = interrupt({
+        "type": "refund_approval",
+        "refund_id": state["refund_id"],
+        "amount": state["amount"],
+        "reason": state["reason"],
+    })
+
+    return {
+        "approved": decision["approved"],
+        "approval_reason": decision.get("reason"),
+    }
+```
+
+这里向外部传递审批所需的信息。
+
+注意：
+
+- `interrupt()` 会暂停当前 Graph。
+- Checkpointer 保存可恢复状态。
+- 暂停信息可以通过 Graph 状态和中断信息供审批界面展示。
+- 人工审批结果通过 resume 输入传回 Graph。
+
+#### 14.4.3 使用 Command(resume=...) 恢复
+
+恢复时必须使用原来的 `thread_id`。
+
+```python
+from langgraph.types import Command
+
+config = {
+    "configurable": {
+        "thread_id": str(run.id)
+    }
+}
+
+result = await graph.ainvoke(
+    Command(
+        resume={
+            "approved": True,
+            "reason": "符合退款政策",
+        }
+    ),
+    config=config,
+)
+```
+
+拒绝审批也可以恢复：
+
+```python
+result = await graph.ainvoke(
+    Command(
+        resume={
+            "approved": False,
+            "reason": "不符合退款条件",
+        }
+    ),
+    config=config,
+)
+```
+
+这里的 `Command(resume=...)` 是向暂停的 Graph 提供恢复输入，而不是创建新的执行线程。
+
+#### 14.4.4 最重要的坑：节点可能重新执行
+
+假设一个节点：
+
+```python
+async def approval_node(state):
+    await refund_service.create_refund(
+        state["refund_id"]
+    )
+
+    decision = interrupt({
+        "refund_id": state["refund_id"]
+    })
+
+    return {
+        "approved": decision["approved"]
+    }
+```
+
+问题：
+
+1. 首次执行，退款操作成功。
+2. 执行到 `interrupt()`，Graph 暂停。
+3. 人工审批。
+4. 使用 `Command(resume=...)` 恢复。
+5. 节点从头重新执行。
+6. 退款操作可能再次发生。
+
+因此，**不能把不可幂等的业务副作用放在 interrupt() 之前。**
+
+推荐调整：
+
+```python
+async def approval_node(state):
+    decision = interrupt({
+        "refund_id": state["refund_id"],
+        "amount": state["amount"],
+    })
+
+    return {
+        "approved": decision["approved"],
+        "approval_reason": decision.get("reason"),
+    }
+```
+
+审批完成后，再进入独立的退款执行节点。
+
+#### 14.4.5 推荐的审批节点拆分
+
+```text
+prepare_refund
+      |
+      v
+approval_node
+      |
+      v
+interrupt()
+      |
+      | 等待人工审批
+      v
+Command(resume=...)
+      |
+      v
+validate_approval
+      |
+      +---- 拒绝 ---> refund_rejected
+      |
+      +---- 通过 ---> execute_refund
+                           |
+                           v
+                     refund_completed
+```
+
+这样可以明确区分：
+
+- 审批请求。
+- 人工决策。
+- 决策校验。
+- 真实业务副作用。
+
+`execute_refund` 必须继续使用业务幂等键、数据库约束和业务状态机保护。
+
+#### 14.4.6 interrupt() 不负责审批安全
+
+需要特别注意：
+
+Graph 收到的 resume 数据不能直接视为可信审批结果。
+
+例如：
+
+```python
+{
+    "approved": True
+}
+```
+
+不能证明审批人真的有审批权限。
+
+生产环境必须由业务后端完成：
+
+1. 验证当前用户身份。
+2. 验证用户拥有对应审批权限。
+3. 验证审批记录属于当前 Run。
+4. 验证审批仍处于 pending。
+5. 防止重复审批。
+6. 持久化审批人、审批结果和时间。
+7. 只有业务审批成功后，才允许恢复 Graph。
+
+**真正的审批事实应该保存在业务数据库中，而不是只保存在 Graph State 中。**
+
+#### 14.4.7 本节核心结论
+
+1. `interrupt()` 用于暂停 Graph，等待外部输入。
+2. `Command(resume=...)` 用于向原 Graph 提供恢复输入。
+3. 恢复时必须使用原来的 `thread_id`。
+4. 中断节点可能从头重新执行。
+5. 不可幂等副作用不能放在 interrupt() 之前。
+6. 人工审批必须经过后端身份、权限和状态校验。
+7. Checkpoint 保存的是执行状态，业务数据库保存的才是审批事实。 
+
+
+
+### 14.5 人工审批与 Checkpoint 的一致性设计
+
+#### 14.5.1 为什么审批和 Graph 恢复会出现不一致？
+
+人工审批涉及两套独立状态：
+
+**业务审批状态**
+
+```text
+pending → approved
+        → rejected
+```
+
+**LangGraph 执行状态**
+
+```text
+running → interrupted
+        → resumed
+        → completed
+```
+
+两者不是同一个状态机。
+
+典型故障：
+
+1. 用户点击审批通过。
+2. 后端将审批记录更新为 approved。
+3. 数据库事务提交成功。
+4. 调用 `Command(resume=...)`。
+5. Worker 崩溃，Graph 没有成功恢复。
+
+此时：
+
+- 业务审批已经成功。
+- Graph 仍然处于 interrupted。
+- 用户不能重新审批。
+- 系统必须能够自动恢复 Graph。
+
+#### 14.5.2 正确设计：审批事务与 Graph 恢复解耦
+
+推荐流程：
+
+```text
+用户提交审批
+      |
+      v
+后端权限校验
+      |
+      v
+数据库事务
+  ├── 更新审批记录
+  ├── 写入审批结果
+  └── 写入 Outbox 事件
+      |
+      v
+事务提交
+      |
+      v
+Outbox Worker
+      |
+      v
+恢复原 thread_id
+      |
+      v
+Command(resume=...)
+      |
+      v
+Graph 继续执行
+```
+
+关键原则：
+
+- 审批结果必须先持久化。
+- Outbox 事件必须与审批结果在同一个数据库事务中提交。
+- Graph 恢复可以异步执行。
+- 恢复失败可以重试。
+- 不要求用户重复审批。
+
+#### 14.5.3 防止重复审批
+
+不能只依赖前端禁用按钮。
+
+后端必须保证审批状态只能从 pending 转换一次。
+
+例如：
+
+```sql
+UPDATE approval_requests
+SET
+    status = 'approved',
+    approved_by = :user_id,
+    approved_at = NOW()
+WHERE id = :approval_id
+  AND status = 'pending'
+RETURNING id;
+```
+
+判断结果：
+
+- 返回一条记录：本次审批成功。
+- 返回零条记录：审批已经处理或状态不允许变更。
+
+实际系统还应检查：
+
+- 当前用户是否有审批权限。
+- 审批记录是否属于当前租户。
+- 审批是否对应当前 Agent Run。
+- 审批是否已过期。
+- 是否存在重复请求。
+
+数据库状态条件更新才是防止并发重复审批的核心保障。
+
+#### 14.5.4 Outbox 保证审批结果可靠传递
+
+假设审批成功后，直接调用 Graph 恢复：
+
+```python
+await approval_service.approve(approval_id)
+
+await graph.ainvoke(
+    Command(resume=decision),
+    config=config,
+)
+```
+
+存在问题：
+
+审批提交成功，但 Graph 恢复调用失败，系统可能丢失恢复任务。
+
+改成 Outbox：
+
+```python
+async with session.begin():
+    approval = await approve_once(
+        approval_id,
+        user_id,
+    )
+
+    await create_outbox_event(
+        event_type="approval.completed",
+        aggregate_id=approval.id,
+        payload={
+            "run_id": str(approval.run_id),
+            "approval_id": str(approval.id),
+            "decision": approval.status,
+        },
+    )
+```
+
+审批与 Outbox 同事务提交。
+
+Outbox Worker 负责：
+
+1. 领取待处理事件。
+2. 获取对应 Agent Run。
+3. 验证 Run 仍允许恢复。
+4. 使用原 thread_id。
+5. 调用 `Command(resume=...)`。
+6. 成功后记录事件处理结果。
+7. 失败后按策略重试。
+
+#### 14.5.5 Graph 恢复也需要幂等设计
+
+需要注意一个容易忽略的问题：
+
+Outbox 至少一次投递，意味着同一个恢复任务可能被执行多次。
+
+不能仅依赖 Outbox 的状态防止重复恢复。
+
+建议：
+
+- 为审批决策建立唯一标识。
+- 每个审批只允许产生一个有效决策。
+- 恢复前检查业务 Run 状态。
+- 对恢复任务建立持久化状态和租约。
+- 业务副作用继续使用独立幂等键。
+- 防止多个 Worker 同时恢复同一个 Run。
+
+如果恢复调用成功但 Outbox 完成状态尚未提交，Worker 可能再次领取任务。因此恢复流程必须能够处理重复投递。
+
+#### 14.5.6 恢复成功与审批成功是两个不同事实
+
+建议明确区分：
+
+| 状态                | 含义                             |
+| ------------------- | -------------------------------- |
+| approval = approved | 人工审批已经通过                 |
+| resume = pending    | Graph 恢复任务尚未完成           |
+| resume = processing | Worker 正在恢复 Graph            |
+| resume = completed  | Graph 恢复调用已经成功           |
+| resume = failed     | 恢复任务失败，等待重试或人工处理 |
+
+不能因为 Graph 恢复失败，就把已经成功的审批改回 pending。
+
+也不能因为审批通过，就直接将 Agent Run 改成 completed。
+
+#### 14.5.7 当前项目的推荐架构
+
+```text
+Approval API
+    |
+    v
+权限与状态校验
+    |
+    v
+PostgreSQL Transaction
+    |
+    ├── Approval
+    |
+    └── Outbox
+          |
+          v
+      Outbox Worker
+          |
+          v
+      Agent Run 校验
+          |
+          v
+      原 thread_id
+          |
+          v
+      Command(resume=...)
+          |
+          v
+      LangGraph Checkpointer
+          |
+          v
+      Graph 继续执行
+```
+
+各层职责：
+
+- Approval：保存人工审批事实。
+- Outbox：保证恢复任务可靠产生。
+- Outbox Worker：执行恢复调度。
+- Agent Run：控制业务生命周期。
+- Checkpointer：恢复 Graph State。
+- 幂等机制：防止重复业务副作用。
+
+#### 14.5.8 本节核心结论
+
+1. 审批状态与 Graph 状态是两套独立状态机。
+2. 审批结果必须先可靠持久化。
+3. 审批记录和 Outbox 事件应在同一个事务中提交。
+4. 前端禁用按钮不能代替后端并发控制。
+5. Outbox 解决可靠投递，不自动保证 Graph 恢复 exactly-once。
+6. 恢复操作必须考虑重复投递和 Worker 崩溃。
+7. 审批成功不能因为 Graph 恢复失败而回滚。
+8. Checkpoint、业务状态、审批记录各自有明确职责。
+
+### 14.6 Checkpoint 历史、状态回溯与故障恢复策略
+
+#### 14.6.1 什么是历史 Checkpoint？
+
+LangGraph 不仅可以保存当前 Graph State，也可以保留同一个 thread 下的历史 Checkpoint。
+
+每个 Checkpoint 对应某个时间点的 Graph 状态。
+
+可以用于：
+
+- 查看历史执行状态。
+- 分析 Graph 在哪个节点出现异常。
+- 定位 State 的变化过程。
+- 从历史状态创建新的执行分支。
+- 辅助故障排查和恢复。
+
+注意：历史 Checkpoint 是执行状态快照，不是完整业务审计日志。
+
+#### 14.6.2 查看当前状态
+
+LangGraph 提供 `get_state()`：
+
+```python
+state = await graph.aget_state(config)
+
+print(state.values)
+print(state.next)
+print(state.config)
+```
+
+常用字段：
+
+| 字段         | 含义                   |
+| ------------ | ---------------------- |
+| `values`     | 当前 Graph State       |
+| `next`       | 接下来准备执行的节点   |
+| `config`     | 对应 Checkpoint 的配置 |
+| `metadata`   | Checkpoint 元数据      |
+| `created_at` | Checkpoint 创建时间    |
+
+可以通过它判断：
+
+- Graph 当前保存了什么状态。
+- 是否还有待执行节点。
+- 当前执行是否处于中断状态。
+- 对应的 Checkpoint 是哪个。
+
+#### 14.6.3 查看历史状态
+
+LangGraph 提供 `get_state_history()`：
+
+```python
+async for snapshot in graph.aget_state_history(config):
+    print(snapshot.values)
+    print(snapshot.next)
+    print(snapshot.config)
+```
+
+可以遍历某个 thread 的历史快照。
+
+典型用途：
+
+1. 找到某次异常之前的 Checkpoint。
+2. 对比异常前后的 Graph State。
+3. 确认哪个节点修改了关键状态。
+4. 分析执行路径。
+5. 为受控恢复提供依据。
+
+历史状态查询不应该直接修改生产业务数据。
+
+#### 14.6.4 Time Travel：从历史状态重新执行
+
+LangGraph 支持从历史 Checkpoint 重新执行。
+
+基本思路：
+
+1. 找到目标历史 Checkpoint。
+2. 获取对应的 checkpoint config。
+3. 使用该 config 重新调用 Graph。
+4. Graph 从对应历史状态继续执行。
+
+例如：
+
+```python
+history = [
+    snapshot
+    async for snapshot in graph.aget_state_history(config)
+]
+
+target = history[2]
+
+result = await graph.ainvoke(
+    None,
+    config=target.config,
+)
+```
+
+具体历史记录的选择必须经过业务判断。
+
+从历史 Checkpoint 重新执行时，可能形成新的执行分支，而不是简单地删除后续所有历史记录。
+
+#### 14.6.5 回到历史状态不等于业务回滚
+
+这是本节最重要的知识点。
+
+假设执行过程：
+
+```text
+节点 A：查询订单
+   |
+   v
+节点 B：创建退款
+   |
+   v
+Checkpoint B
+   |
+   v
+节点 C：生成通知
+   |
+   v
+节点 D：执行异常
+```
+
+此时从节点 B 之前的 Checkpoint 重新执行：
+
+- Graph 可能再次进入退款节点。
+- 退款 API 不会因为 Graph 回溯而自动撤销之前的退款。
+- 数据库已经提交的业务事务也不会自动回滚。
+- 外部消息也不会自动撤回。
+
+因此：
+
+**Graph Time Travel 是执行状态回溯，不是现实世界业务事务回滚。**
+
+#### 14.6.6 生产环境的安全恢复策略
+
+恢复前必须检查：
+
+1. Agent Run 当前状态。
+2. 当前 Worker 租约和 fencing token。
+3. 历史 Checkpoint 对应的 Graph State。
+4. 已经完成的业务操作。
+5. 外部 API 是否已经产生副作用。
+6. 是否存在待处理的 Outbox 事件。
+7. 是否可以安全重试。
+
+根据检查结果选择：
+
+| 故障类型         | 推荐处理                       |
+| ---------------- | ------------------------------ |
+| Graph State 丢失 | 从有效 Checkpoint 恢复         |
+| 节点执行失败     | 根据节点幂等性决定重试         |
+| 退款已经成功     | 查询业务退款状态，禁止重复退款 |
+| 审批已经成功     | 使用已持久化审批结果恢复 Graph |
+| Worker 崩溃      | 重新领取 Run，校验租约后恢复   |
+| 历史状态存在异常 | 先分析业务事实，再执行受控恢复 |
+
+#### 14.6.7 Checkpoint 与 RunEvent 的区别
+
+| 对比                 | Checkpoint       | RunEvent         |
+| -------------------- | ---------------- | ---------------- |
+| 核心作用             | 保存 Graph State | 记录执行事件     |
+| 数据形态             | 状态快照         | 事件记录         |
+| 主要消费者           | LangGraph        | 前端时间线、审计 |
+| 是否用于恢复         | 是               | 否               |
+| 是否记录业务事实     | 不负责           | 不负责           |
+| 是否适合展示执行轨迹 | 辅助             | 是               |
+
+两者可以互相补充，但不能相互替代。
+
+#### 14.6.8 本节核心结论
+
+1. `get_state()` 查看当前 Graph 状态。
+2. `get_state_history()` 查看历史 Checkpoint。
+3. Time Travel 可以从历史状态重新执行。
+4. 历史状态重新执行可能产生新的执行分支。
+5. Checkpoint 回溯不会撤销真实业务副作用。
+6. 生产恢复必须先检查业务事实。
+7. RunEvent 负责执行轨迹，Checkpoint 负责状态恢复。
+8. 任何可能重复执行的业务节点都必须具备幂等保护。
+
+### 14.7 Checkpoint 清理、数据保留与生产环境运维
+
+#### 14.7.1 为什么需要 Checkpoint 清理？
+
+Checkpoint 会随着 Graph 执行不断增长。
+
+一个长期运行的 Agent 系统可能产生：
+
+- 大量 Agent Run。
+- 每个 Run 多个 Checkpoint。
+- 多个历史执行分支。
+- 大量 Graph State。
+- 中断和恢复产生的历史快照。
+
+如果不进行管理，可能导致：
+
+1. 数据库持续膨胀。
+2. PostgreSQL 存储成本增加。
+3. 备份和恢复时间变长。
+4. 查询和维护成本增加。
+5. 敏感信息长期滞留。
+
+因此，Checkpoint 必须有明确的数据保留策略。
+
+#### 14.7.2 Checkpoint 保留策略
+
+不能简单地认为 Run completed 就应该立即删除 Checkpoint。
+
+建议根据 Run 状态和业务要求制定策略：
+
+| Run 状态    | 建议策略               |
+| ----------- | ---------------------- |
+| queued      | 保留                   |
+| running     | 保留                   |
+| interrupted | 必须保留               |
+| failed      | 根据重试和排障要求保留 |
+| completed   | 保留一段时间后清理     |
+| cancelled   | 根据审计要求保留       |
+| expired     | 根据恢复和审计要求清理 |
+
+还需要考虑：
+
+- 是否仍有待处理的 Outbox 事件。
+- 是否存在未完成的审批。
+- 是否处于人工故障排查阶段。
+- 是否有法律或审计保留要求。
+- 是否需要支持历史执行回放。
+
+#### 14.7.3 不要只按时间删除 Checkpoint
+
+危险示例：
+
+```sql
+DELETE FROM checkpoints
+WHERE checkpoint_ts < NOW() - INTERVAL '30 days';
+```
+
+问题：
+
+- 可能删除仍在执行的 Run 的恢复状态。
+- 可能删除 interrupted Run 的关键状态。
+- 可能删除正在进行审批的 Graph 状态。
+- 可能破坏历史恢复能力。
+
+推荐先通过业务 Run 表筛选符合清理条件的 Run，再执行受控清理。
+
+例如：
+
+```text
+completed / cancelled / expired
+       |
+       v
+超过保留期限
+       |
+       v
+没有待处理审批
+       |
+       v
+没有待处理恢复任务
+       |
+       v
+确认不再需要恢复
+       |
+       v
+进入清理流程
+```
+
+#### 14.7.4 清理任务必须具备并发安全
+
+Checkpoint 清理 Worker 不能与 Graph 执行 Worker 互相干扰。
+
+需要考虑：
+
+- 清理前检查 Run 状态。
+- 防止 Run 在清理期间重新进入执行状态。
+- 使用事务和必要的行锁保护业务状态。
+- 与恢复任务建立明确的互斥规则。
+- 清理失败可以重试。
+- 清理过程具备审计记录。
+
+对于需要恢复的 Run，清理操作必须拒绝执行。
+
+**不能出现 Graph 正在运行，Checkpoint 却被清理的情况。**
+
+#### 14.7.5 Checkpoint 中的敏感数据
+
+Graph State 可能包含：
+
+- 用户输入。
+- 客户姓名和联系方式。
+- 订单信息。
+- 退款金额。
+- 工具调用参数。
+- 检索结果。
+- 模型生成内容。
+
+因此 Checkpoint 应当按照业务敏感数据管理。
+
+主要措施：
+
+1. 最小化 State 中保存的数据。
+2. 不保存不必要的身份证、银行卡等敏感信息。
+3. 数据库访问权限最小化。
+4. 生产环境启用适当的静态数据加密和传输加密。
+5. 对日志和调试输出进行脱敏。
+6. 制定明确的数据保留与删除策略。
+7. 对 Checkpoint 访问进行审计。
+
+不要把 Checkpoint 当作一个可以随意查看的普通调试缓存。
+
+#### 14.7.6 多租户隔离
+
+当前项目是多租户售后系统。
+
+Checkpoint 访问不能只依赖 thread_id。
+
+例如：
+
+```python
+config = {
+    "configurable": {
+        "thread_id": str(run.id)
+    }
+}
+```
+
+这只能定位 Graph 线程，不能代替权限校验。
+
+正确访问流程：
+
+```text
+用户请求
+   |
+   v
+身份认证
+   |
+   v
+获取 tenant_id
+   |
+   v
+查询 Agent Run
+   |
+   v
+校验 tenant_id
+   |
+   v
+校验 Run 所属关系
+   |
+   v
+校验操作者权限
+   |
+   v
+访问对应 Checkpoint
+```
+
+需要特别注意：
+
+- 不允许客户端直接指定任意 thread_id 访问其他租户的数据。
+- 不允许仅凭 checkpoint_id 获取历史状态。
+- 恢复 Graph 前必须重新验证业务权限。
+- 管理员跨租户访问也必须有明确授权和审计。
+
+#### 14.7.7 当前项目推荐的运维架构
+
+```text
+Agent Run
+    |
+    v
+LangGraph Checkpointer
+    |
+    v
+PostgreSQL
+    |
+    v
+Checkpoint Maintenance Worker
+    |
+    ├── 检查 Run 状态
+    ├── 检查恢复任务
+    ├── 检查审批状态
+    ├── 检查保留期限
+    ├── 执行安全清理
+    └── 记录清理审计
+```
+
+Checkpoint 清理应当是独立的运维职责，不应该混入普通 Graph 执行逻辑。
+
+另外，LangGraph Checkpointer 的具体表结构和清理能力取决于所使用的版本及实现。生产环境应优先使用官方支持的管理方式，不要假设所有 Checkpoint 存储都能安全地通过直接删除底层表记录完成清理。
+
+#### 14.7.8 本节核心结论
+
+1. Checkpoint 会持续增长，需要保留和清理策略。
+2. completed 不代表必须立即删除。
+3. interrupted 和 running 状态必须保护。
+4. 清理不能只依赖时间条件。
+5. 清理 Worker 必须与执行和恢复流程并发安全。
+6. Checkpoint 可能包含敏感业务数据。
+7. 多租户访问必须校验 tenant_id、Run 归属和操作者权限。
+8. Checkpoint 清理属于独立运维职责。
+
+### 14.8 LangGraph Checkpoint 实战接入方案
+
+#### 14.8.1 当前项目的接入目标
+
+当前项目已经具备：
+
+- Agent Run 生命周期管理。
+- RunEvent 事件持久化。
+- Agent Run Worker。
+- Outbox 可靠事件投递。
+- 人工审批业务流程。
+- PostgreSQL 数据库。
+- 售后订单、退款等业务工具。
+
+本次接入不应该重新实现这些基础设施。
+
+目标是：
+
+**在现有 Agent Run 执行架构中接入 LangGraph PostgreSQL Checkpointer，实现 Graph 状态持久化、中断恢复和人工审批恢复。**
+
+#### 14.8.2 整体架构
+
+```text
+                Agent API
+                    |
+                    v
+                 Agent Run
+                    |
+                    v
+               Run Worker
+                    |
+                    v
+                 LangGraph
+                    |
+          +---------+---------+
+          |                   |
+          v                   v
+    Graph State          Business Tools
+          |                   |
+          v                   v
+   PostgreSQL         Business Database
+   Checkpointer       Order / Refund
+          |
+          v
+     Checkpoint
+
+另外：
+
+Approval API
+     |
+     v
+Approval Transaction
+     |
+     +---- Approval Record
+     |
+     +---- Outbox Event
+                |
+                v
+           Outbox Worker
+                |
+                v
+         Resume Original Graph
+```
+
+各模块继续保持职责独立。
+
+#### 14.8.3 Run 与 thread_id 映射
+
+首期采用一个 Agent Run 对应一个 LangGraph thread：
+
+```python
+thread_id = str(run.id)
+
+config = {
+    "configurable": {
+        "thread_id": thread_id
+    }
+}
+```
+
+约束：
+
+- 同一个 Run 始终使用同一个 thread_id。
+- 不同 Run 使用不同 thread_id。
+- Worker 重启不能重新生成 thread_id。
+- 恢复必须找到原有 Checkpoint。
+- 不允许客户端直接指定任意 thread_id。
+
+#### 14.8.4 PostgreSQL Checkpointer 接入
+
+使用 LangGraph 官方 PostgreSQL Checkpointer。
+
+核心依赖：
+
+```text
+langgraph-checkpoint-postgres
+```
+
+异步执行使用：
+
+```python
+from langgraph.checkpoint.postgres.aio import (
+    AsyncPostgresSaver,
+)
+```
+
+核心初始化方式：
+
+```python
+checkpointer = AsyncPostgresSaver(
+    connection_pool
+)
+
+await checkpointer.setup()
+
+graph = builder.compile(
+    checkpointer=checkpointer
+)
+```
+
+这里展示架构示意，实际初始化、连接池和关闭方式需要结合项目当前 LangGraph 版本及数据库连接管理方式实现。
+
+生产要求：
+
+- 使用 PostgreSQL 持久化。
+- 多 Worker 共享 Checkpoint 存储。
+- 正确管理连接池生命周期。
+- 初始化表结构。
+- 不允许每个请求重复创建数据库连接池。
+- 不允许生产环境使用 MemorySaver。
+
+#### 14.8.5 首次执行与恢复执行
+
+首次执行：
+
+```python
+result = await graph.ainvoke(
+    initial_state,
+    config=config,
+)
+```
+
+恢复执行：
+
+```python
+result = await graph.ainvoke(
+    None,
+    config=config,
+)
+```
+
+人工审批恢复：
+
+```python
+from langgraph.types import Command
+
+result = await graph.ainvoke(
+    Command(
+        resume=approval_result
+    ),
+    config=config,
+)
+```
+
+三种执行方式必须由统一的 Graph 执行服务管理。
+
+不能让 API、Worker 和审批接口分别实现一套 Graph 执行逻辑。
+
+#### 14.8.6 Worker 恢复流程
+
+```text
+领取 Agent Run
+      |
+      v
+校验 Run 状态
+      |
+      v
+获取 Worker Lease
+      |
+      v
+校验 Fencing Token
+      |
+      v
+加载原 thread_id
+      |
+      v
+检查 Checkpoint
+      |
+      +---- 不存在 ----> 首次执行
+      |
+      +---- 存在 ------> 恢复执行
+                           |
+                           v
+                      持久化事件
+                           |
+                           v
+                      更新 Run 状态
+```
+
+关键要求：
+
+- 恢复前必须校验 Run 状态。
+- 恢复前必须校验租约。
+- 所有重要业务写入继续校验 fencing token。
+- Run 终态禁止自动恢复。
+- Worker 崩溃后可以重新领取。
+- 恢复失败进入明确的重试或失败处理流程。
+
+#### 14.8.7 人工审批恢复流程
+
+```text
+用户提交审批
+      |
+      v
+Approval API
+      |
+      v
+数据库事务
+  ├── 保存审批结果
+  └── 写入 Outbox
+      |
+      v
+Outbox Worker
+      |
+      v
+验证 Agent Run
+      |
+      v
+加载原 thread_id
+      |
+      v
+Command(resume=...)
+      |
+      v
+Graph 继续执行
+```
+
+审批记录是业务事实。
+
+Checkpoint 是 Graph 执行状态。
+
+Outbox 是可靠恢复任务的来源。
+
+三者不能相互替代。
+
+#### 14.8.8 需要重点补充的测试
+
+**Checkpoint 基础测试**
+
+- Graph 执行后能够保存 Checkpoint。
+- 相同 thread_id 可以加载状态。
+- 不同 thread_id 状态相互隔离。
+- Worker 重启后可以恢复。
+- Checkpoint 数据能够持久化。
+
+**Worker 恢复测试**
+
+- Worker 崩溃后可以重新领取 Run。
+- 使用原 thread_id 恢复。
+- 过期 Worker 不能提交结果。
+- Fencing Token 失效时拒绝写入。
+- 已完成 Run 不允许恢复。
+
+**人工审批测试**
+
+- interrupt 后 Graph 能够暂停。
+- 审批通过后能够恢复。
+- 审批拒绝后走拒绝分支。
+- 重复审批不能产生重复决策。
+- 审批提交成功但 Graph 恢复失败，可以重试。
+- 重复 Outbox 投递不会造成重复业务副作用。
+
+**业务安全测试**
+
+- 退款节点具有幂等保护。
+- 恢复不会重复创建退款。
+- 跨租户不能访问其他 Run 的 Checkpoint。
+- RunEvent 与 Graph 执行结果保持业务语义一致。
+
+#### 14.8.9 本章最终架构原则
+
+1. Agent Run 管理业务执行生命周期。
+2. LangGraph 管理 Graph 节点执行。
+3. PostgreSQL Checkpointer 管理 Graph State 持久化。
+4. RunEvent 管理执行轨迹。
+5. Outbox 管理可靠恢复任务。
+6. Approval 表管理人工审批事实。
+7. Lease 和 Fencing Token 管理 Worker 执行权。
+8. 业务幂等机制保护外部副作用。
+9. Checkpoint 不能替代业务数据库。
+10. Graph 恢复不能绕过业务权限和状态校验。
+
+
+
+## 15. 人工审批与前端审批页
+
+### 15.1 人工审批的本质
+
+人工审批（Human-in-the-Loop）是指 Agent 在执行高风险操作前暂停自动执行，将决策权交给人类，由人类批准、拒绝或撤销后，再决定是否继续执行。
+
+人工审批不是简单地在前端增加一个确认按钮，而是一个完整的后端业务流程。
+
+核心流程：
+
+1. Agent 执行到高风险操作。
+2. 后端创建 Approval 记录。
+3. Graph 通过 `interrupt()` 暂停执行。
+4. 前端展示待审批事项。
+5. 审批人提交批准或拒绝。
+6. 后端校验审批权限和当前状态。
+7. 批准后创建恢复任务，由 Worker 恢复 Graph。
+8. 拒绝后结束对应执行流程。
+
+**核心原则：审批决策由人类完成，Agent 恢复由后端 Worker 完成。**
+
+### 15.2 审批决策与 Graph 恢复是两个阶段
+
+审批决策和 Graph 恢复不能混为一谈。
+
+**阶段一：审批决策**
+
+负责：
+
+- 验证审批人身份和权限。
+- 验证 Approval 是否属于当前租户。
+- 检查审批状态是否仍然为 pending。
+- 记录 approved、rejected 或 cancelled。
+- 生成对应的审批事件。
+- 批准时创建恢复任务。
+
+**阶段二：Graph 恢复**
+
+负责：
+
+- Worker 获取恢复任务。
+- 校验任务 Lease 和 fencing token。
+- 获取原 Run 和原 Checkpoint。
+- 恢复 Graph 执行。
+- 执行被批准的工具调用。
+- 更新 Run、Approval 和相关业务状态。
+
+二者分离的原因：
+
+- HTTP 请求不能承担长时间的 Graph 执行。
+- 审批接口不应该直接执行高风险业务副作用。
+- Worker 崩溃后可以通过恢复任务重新接管。
+- 审批决策可以先持久化，再异步恢复执行。
+
+**审批接口负责作出决策，Worker 负责继续执行。**
+
+### 15.3 审批接口必须具备服务端校验
+
+前端隐藏按钮不等于安全控制。
+
+所有审批规则必须由后端校验。
+
+重点包括：
+
+1. **身份认证**：确认当前操作者是谁。
+2. **权限校验**：操作者是否拥有 `agent:approve` 权限。
+3. **租户隔离**：Approval 是否属于当前租户。
+4. **资源归属**：Approval、Run 和业务对象之间的关联是否合法。
+5. **状态校验**：只有 pending 状态允许决策。
+6. **职责分离**：必要时禁止申请人审批自己的请求。
+7. **参数快照**：审批对象应基于服务端持久化的参数快照，而不是信任前端重新提交的参数。
+
+尤其要注意：
+
+审批通过的应该是服务端记录的那份操作内容，而不是前端临时传入的一组参数。
+
+否则攻击者可能在审批时篡改退款金额、订单号或其他高风险参数。
+
+### 15.4 并发审批与幂等性
+
+审批接口必须考虑重复请求和并发决策。
+
+例如：
+
+- 用户连续点击两次批准。
+- 两个管理员同时批准。
+- 一个管理员批准，另一个管理员拒绝。
+- 审批请求超时后，前端重新提交。
+
+需要保证：
+
+**相同决策重复提交：幂等。**
+
+相同决策重复请求不能创建多次恢复任务，也不能重复执行业务副作用。
+
+**相反决策并发提交：只能有一个成功。**
+
+例如：
+
+- 第一个请求将 pending 更新为 approved。
+- 第二个请求发现状态已经不是 pending。
+- 第二个请求应返回冲突，而不能覆盖第一个决策。
+
+实现时应结合：
+
+- 数据库事务。
+- 行级锁或条件更新。
+- 唯一约束。
+- 明确的状态机。
+- 幂等响应。
+
+不能只依赖前端按钮禁用，因为并发请求可能来自多个浏览器、多个管理员或直接调用 API。
+
+### 15.5 审批恢复必须交给 Worker
+
+批准审批不代表应该在 API 请求中直接恢复 Graph。
+
+正确流程：
+
+1. 审批事务内更新 Approval 状态。
+2. 同一事务内创建 RecoveryTask。
+3. API 返回审批结果。
+4. Worker 领取 RecoveryTask。
+5. Worker 校验 Lease、fencing token 和 Run 执行权。
+6. Worker 使用原 Checkpoint 恢复 Graph。
+7. Graph 继续执行后续步骤。
+
+这样可以避免：
+
+- HTTP 请求超时导致执行状态不明确。
+- API 进程退出导致恢复中断。
+- 多个 Worker 同时恢复同一个 Run。
+- 旧 Worker 在失去执行权后继续写入状态。
+
+恢复时应继续使用原 attempt 和原 thread，而不是把审批恢复误认为一次新的用户重试。
+
+**审批恢复是原执行过程的延续，不是创建一个全新的执行过程。**
+
+### 15.6 前端审批页的职责
+
+前端审批页主要负责：
+
+- 展示待审批列表。
+- 展示审批详情。
+- 展示申请人、申请时间和过期时间。
+- 展示待执行的操作及参数快照。
+- 提供批准、拒绝等操作。
+- 展示审批结果和当前状态。
+- 展示与 Run 时间线的关联信息。
+
+前端需要处理：
+
+1. 加载状态。
+2. 空列表状态。
+3. 请求失败状态。
+4. 分页和筛选。
+5. 重复点击。
+6. 审批状态变化。
+7. 决策成功后的反馈。
+8. 详情与列表状态同步。
+
+前端不应该负责：
+
+- 判断当前用户是否真的有审批权限。
+- 决定审批是否有效。
+- 修改服务端审批状态。
+- 直接恢复 Graph。
+- 自己执行退款、换货等高风险业务操作。
+
+前端是审批交互入口，不是审批安全边界。
+
+### 15.7 审批状态与执行状态不能混淆
+
+Approval 和 Agent Run 是两个不同的状态机。
+
+**Approval 状态**描述人类决策：
+
+- pending：等待审批。
+- approved：已批准。
+- rejected：已拒绝。
+- expired：已过期。
+- cancelled：已撤销。
+
+**Run 状态**描述 Agent 执行：
+
+- queued：等待执行。
+- running：执行中。
+- interrupted：等待人工决策。
+- recovering：恢复执行中。
+- completed：执行完成。
+- failed：执行失败。
+- cancelled：执行取消。
+
+二者有关联，但不能相互替代。
+
+例如：
+
+- Approval 已 approved，不代表 Run 已 completed。
+- Approval 已 rejected，Run 应根据业务规则结束或取消。
+- Approval 已 expired，不代表只更新 Approval 就足够，还要处理关联任务和业务流程。
+- Approval 已 approved，但 Worker 尚未恢复时，Run 可能仍处于 interrupted 或等待恢复的状态。
+
+**审批结果是决策事实，Run 状态是执行事实。**
+
+### 15.8 本章工程原则
+
+1. 人工审批是后端业务能力，不是前端弹窗。
+2. Graph 通过 interrupt 暂停，审批后通过恢复机制继续执行。
+3. 审批决策与 Graph 恢复必须分离。
+4. 审批权限、租户隔离和资源归属必须由服务端校验。
+5. 审批参数以服务端持久化快照为准，不能信任前端重新提交的参数。
+6. 重复决策必须幂等，相反决策必须冲突。
+7. 审批与恢复任务应在事务边界内保持一致。
+8. Worker 恢复必须有 Lease 和 fencing token 保护。
+9. 审批恢复沿用原 attempt 和原 thread。
+10. 前端负责交互，后端负责安全与业务状态。
+11. Approval 状态与 Run 状态必须分别建模。
+12. 审批超时、撤销、拒绝和恢复失败都必须有明确的状态收敛策略。
+
+**最终理解：人工审批不是让 Agent 停下来等用户点按钮，而是建立一套具备权限控制、持久化、幂等、并发保护和异步恢复能力的企业级人工决策机制。**
+
+建议按「数据模型 → 摄取链路 → 检索/引用 → Agent 工具 → 前端」的顺序阅读，不要从 API 层开始。核心只有 7 个文件。
+
+## 16. 执行轨迹控制台扩展
+
+### 16.1 执行轨迹控制台的定位
+
+#### 16.1.1 为什么需要执行轨迹控制台
+
+普通聊天界面主要展示：
+
+- 用户输入。
+- Agent 最终回答。
+- 对话历史。
+
+但企业级 Agent 一次 Run 内部可能经历：
+
+- 模型调用。
+- Tool 调用。
+- 多个 Graph Node。
+- RAG 检索。
+- 人工审批。
+- Checkpoint 恢复。
+- Worker 重试。
+- 异常和超时。
+
+只看最终回答，无法知道 Agent 是如何得到结果的，也无法定位执行失败的位置。
+
+执行轨迹控制台（Trace Console）就是用于观察、追踪和分析一次 Agent Run 完整执行过程的管理界面。
+
+#### 16.1.2 执行轨迹控制台的核心能力
+
+主要包括：
+
+1. **执行概览**：Run ID、状态、开始时间、结束时间、总耗时。
+2. **步骤追踪**：每个 Graph Node 的执行情况。
+3. **模型调用**：模型名称、调用状态、耗时及相关信息。
+4. **工具调用**：工具名称、输入参数、输出结果、执行状态。
+5. **事件时间线**：按时间顺序展示 RunEvent。
+6. **异常诊断**：错误类型、错误信息、失败步骤。
+7. **执行关联**：Run、Attempt、Thread、Checkpoint、ToolExecution 之间的关系。
+
+目标是能够回答：
+
+- Agent 执行了哪些步骤？
+- 哪一步耗时最长？
+- 哪个工具调用失败？
+- 是否发生过人工审批？
+- 是否发生过 Worker 恢复？
+- 最终结果是如何产生的？
+
+#### 16.1.3 必须明确的数据职责边界
+
+执行轨迹控制台不是一个新的事实存储系统，而是多个数据源的统一展示入口。
+
+| 数据来源      | 核心职责                   |
+| ------------- | -------------------------- |
+| AgentRun      | 业务执行实例及生命周期     |
+| RunEvent      | 执行过程中的事件记录       |
+| Checkpoint    | LangGraph 内部状态持久化   |
+| ToolExecution | 工具调用执行记录及幂等控制 |
+| 业务数据库    | 订单、退款、换货等业务事实 |
+| Approval      | 人工审批决策记录           |
+
+特别注意：
+
+- RunEvent 不等于 Checkpoint。
+- Checkpoint 不等于业务审计日志。
+- ToolExecution 不等于业务操作最终结果。
+- 前端时间线不应该成为业务事实的唯一来源。
+
+#### 16.1.4 为什么必须保留完整执行过程
+
+假设一次退款 Agent 执行失败。
+
+只看到最终状态 `failed`，无法确定问题发生在哪里。
+
+完整轨迹可能是：
+
+1. Run 创建成功。
+2. Agent 开始执行。
+3. 查询订单成功。
+4. RAG 检索成功。
+5. 生成退款方案。
+6. 进入人工审批。
+7. 审批通过。
+8. Worker 恢复执行。
+9. 退款工具调用失败。
+
+通过执行轨迹，可以快速定位失败步骤，而不必仅凭最终结果猜测原因。
+
+#### 16.1.5 可观测性与执行控制必须分离
+
+执行轨迹控制台首先是观察和诊断系统。
+
+它可以展示：
+
+- 当前执行状态。
+- 历史事件。
+- 工具调用结果。
+- 错误信息。
+- 恢复记录。
+
+但展示了某个状态，并不意味着前端可以直接修改该状态。
+
+例如：
+
+- 看到工具失败，不代表可以直接重试。
+- 看到 Run 卡住，不代表可以直接将其标记为 completed。
+- 看到 Checkpoint，不代表可以绕过 Worker 恢复流程。
+- 看到退款失败，不代表可以直接重新发起退款。
+
+任何执行控制操作都必须经过后端权限、状态机、幂等性和执行权校验。
+
+#### 16.1.6 本节工程原则
+
+1. 执行轨迹控制台面向完整 Run，而不是单纯展示聊天消息。
+2. 必须能够追踪一次 Run 的步骤、工具调用、事件和异常。
+3. RunEvent 是执行事件记录，不是 Graph 状态快照。
+4. Checkpoint 是 Graph 状态持久化，不是业务事实。
+5. 业务数据库仍然是业务状态的事实来源。
+6. 轨迹数据应支持问题定位和执行分析。
+7. 可观测性与执行控制必须分离。
+8. 任何重试、恢复或取消操作都必须经过后端安全校验。
+
+**最终理解：执行轨迹控制台的核心价值，是让 Agent 的执行过程可见、可追踪、可诊断，而不是让前端绕过后端直接控制 Agent。**
+
+### 16.2 执行轨迹的数据模型与事件关联
+
+#### 16.2.1 Run 是执行轨迹的主聚合入口
+
+一次 Agent Run 可能包含：
+
+- 多个执行步骤。
+- 多次模型调用。
+- 多个工具调用。
+- 多条 RunEvent。
+- 多次人工审批。
+- 多次 Worker 恢复。
+- 多个 Checkpoint。
+
+因此，轨迹控制台应以 `run_id` 作为主要查询入口。
+
+通过 Run ID，可以关联一次业务执行过程中的不同数据。
+
+注意：
+
+Run 是业务执行实例，不代表所有关联记录都必须存储在 Run 表中。
+
+#### 16.2.2 核心数据模型及职责
+
+| 数据模型      | 职责                   | 主要关联                      |
+| ------------- | ---------------------- | ----------------------------- |
+| AgentRun      | 执行实例及生命周期     | run_id                        |
+| RunEvent      | 执行过程事件           | run_id、attempt               |
+| ToolExecution | 工具调用执行记录       | run_id、attempt、tool_call_id |
+| Approval      | 人工审批决策           | run_id、approval_id           |
+| Checkpoint    | Graph 状态快照         | thread_id、checkpoint_id      |
+| 业务数据      | 订单、退款、换货等事实 | 业务对象 ID                   |
+
+不同数据模型有不同职责，不能为了方便展示而将它们混成一个状态表。
+
+#### 16.2.3 Attempt 是执行轮次的重要维度
+
+同一个 Run 可能因为 Worker 崩溃、任务接管等原因经历多次执行尝试。
+
+因此，只使用 `run_id` 不足以区分所有执行轮次。
+
+例如：
+
+| run_id  | attempt | tool_call_id | 结果       |
+| ------- | ------: | ------------ | ---------- |
+| run_001 |       1 | call_001     | started    |
+| run_001 |       1 | call_002     | completed  |
+| run_001 |       1 | call_003     | failed     |
+| run_001 |       1 | call_003     | 接管后恢复 |
+
+执行接管与用户主动重试需要区分：
+
+- Worker 接管：沿用原 attempt 和 thread。
+- 用户主动 retry：创建新的 attempt 和 thread。
+
+因此，轨迹查询应保留 Attempt 维度，不能仅凭时间戳或工具名称区分执行记录。
+
+#### 16.2.4 ToolExecution 与 RunEvent 的关联
+
+两者不能混为一谈。
+
+**ToolExecution：**
+
+- 记录工具调用执行情况。
+- 支持工具调用幂等。
+- 通过 `run_id + attempt + tool_call_id` 识别一次工具调用。
+
+**RunEvent：**
+
+- 记录执行过程中的状态变化。
+- 用于构建前端时间线。
+- 支持执行过程追踪。
+
+例如，一次工具调用可以产生：
+
+1. tool.started
+2. tool.completed
+
+ToolExecution 保存工具执行记录，RunEvent 保存对应的过程事件。
+
+它们可以通过 Run、Attempt 和工具调用标识建立关联。
+
+#### 16.2.5 Approval 与执行轨迹的关联
+
+Approval 是独立的业务审批记录，不应该简单地当作 RunEvent。
+
+例如：
+
+1. Run 执行到高风险工具。
+2. 创建 Approval。
+3. Graph interrupt。
+4. 产生审批等待事件。
+5. 用户批准。
+6. 产生审批决策事件。
+7. Worker 恢复执行。
+
+轨迹控制台需要能够关联：
+
+- Run ID。
+- Approval ID。
+- 审批状态。
+- 审批人。
+- 审批时间。
+- 对应的工具调用。
+- 恢复执行事件。
+
+这样才能完整还原人工审批前后的执行过程。
+
+#### 16.2.6 Checkpoint 与执行轨迹的关联
+
+Checkpoint 保存的是 LangGraph 内部执行状态。
+
+核心定位字段：
+
+- `thread_id`：执行线程。
+- `checkpoint_id`：具体快照。
+- `checkpoint_ns`：Checkpoint 命名空间。
+
+项目中还需要结合 Run 和 Attempt 追踪对应关系。
+
+注意：
+
+Checkpoint 不应该被直接当作前端时间线事件，也不应该将整个 Graph State 直接暴露给前端。
+
+轨迹控制台通常展示必要的快照元信息，而不是无条件读取和展示全部内部状态。
+
+#### 16.2.7 多数据源关联查询的设计原则
+
+轨迹控制台需要综合多个数据源。
+
+查询时应重点考虑：
+
+1. **关联键**：明确 run_id、attempt、tool_call_id、approval_id、thread_id 等。
+2. **数据归属**：校验租户和 Run 的访问权限。
+3. **时间顺序**：统一事件时间排序规则。
+4. **分页边界**：避免大规模事件一次性加载。
+5. **数据一致性**：不同数据源的更新时机可能不同，不能假设所有记录同时产生。
+6. **缺失数据**：允许某些步骤没有工具调用或审批记录。
+7. **查询性能**：合理使用索引，避免逐条查询造成 N+1 问题。
+
+尤其注意：不能仅凭 RunEvent 推断业务操作已经成功。业务最终结果仍然要查询对应的业务数据库。
+
+#### 16.2.8 本节工程原则
+
+1. Run ID 是执行轨迹的主查询入口。
+2. Attempt 是区分执行轮次的重要维度。
+3. ToolExecution 和 RunEvent 职责不同。
+4. Approval 是独立业务记录，通过关联键接入执行轨迹。
+5. Checkpoint 是 Graph 状态持久化，不是时间线事件。
+6. 业务数据库是业务事实来源。
+7. 多数据源关联必须考虑租户隔离、时间顺序和分页。
+8. 不要通过前端拼接数据来代替后端可靠的关联查询。
+
+**最终理解：执行轨迹不是一张事件表，而是以 Run 为中心，将执行事件、工具调用、审批、Checkpoint 和业务事实关联起来的完整数据视图。**
+
+### 16.3 执行轨迹 API 设计与查询性能
+
+#### 16.3.1 API 设计原则
+
+执行轨迹 API 应围绕 Run 组织资源，而不是把所有数据塞进一个超大接口。
+
+建议按职责拆分：
+
+| API                            | 职责                   |
+| ------------------------------ | ---------------------- |
+| GET /runs/{run_id}             | Run 基础信息和执行概览 |
+| GET /runs/{run_id}/events      | 查询执行事件           |
+| GET /runs/{run_id}/tools       | 查询工具调用记录       |
+| GET /runs/{run_id}/approvals   | 查询审批记录           |
+| GET /runs/{run_id}/checkpoints | 查询 Checkpoint 元信息 |
+
+实际路径应服从项目现有 API 路由规范。
+
+设计原则：
+
+- 以 Run 为聚合入口。
+- 不同资源保持独立职责。
+- 支持按需加载。
+- 大数据集合必须分页。
+- 不向前端暴露不必要的内部状态。
+- 所有关联查询必须执行权限校验。
+
+#### 16.3.2 为什么不能返回所有轨迹数据
+
+一次复杂 Agent Run 可能产生数千甚至数万条事件。
+
+如果一次返回全部数据，会导致：
+
+- 数据库查询压力增大。
+- API 响应体过大。
+- 网络传输耗时增加。
+- 前端内存占用增加。
+- React 大量节点渲染。
+- 用户打开控制台时等待时间过长。
+
+因此，轨迹 API 必须支持分页和按需查询。
+
+#### 16.3.3 游标分页优于简单 Offset 分页
+
+Offset 分页：
+
+```sql
+SELECT *
+FROM run_events
+WHERE run_id = :run_id
+ORDER BY created_at, id
+LIMIT 50 OFFSET 5000;
+```
+
+问题：
+
+- Offset 越大，数据库可能需要扫描并跳过越多记录。
+- 新事件持续写入时，分页结果可能发生偏移。
+- 数据量大时性能可能下降。
+
+游标分页可以使用上一页最后一条记录作为下一页查询边界。
+
+例如：
+
+```sql
+SELECT *
+FROM run_events
+WHERE run_id = :run_id
+  AND (
+    created_at > :cursor_created_at
+    OR (
+      created_at = :cursor_created_at
+      AND id > :cursor_id
+    )
+  )
+ORDER BY created_at ASC, id ASC
+LIMIT 50;
+```
+
+响应可以包含：
+
+```json
+{
+  "items": [],
+  "next_cursor": "opaque-cursor",
+  "has_more": true
+}
+```
+
+生产环境中可以将游标编码为不透明字符串，避免前端依赖数据库内部字段结构。
+
+#### 16.3.4 为什么排序必须稳定
+
+仅使用 `created_at` 排序存在问题。
+
+多条事件可能拥有相同时间戳。
+
+如果没有第二排序字段，数据库不保证相同时间戳记录的相对顺序稳定。
+
+因此推荐：
+
+```sql
+ORDER BY created_at ASC, id ASC
+```
+
+其中：
+
+- `created_at`：事件时间。
+- `id`：唯一的稳定排序字段。
+
+游标也必须包含这两个字段。
+
+这样才能保证分页边界明确，避免重复读取或遗漏记录。
+
+#### 16.3.5 查询性能与索引设计
+
+轨迹查询通常具有固定条件：
+
+```sql
+WHERE run_id = ?
+ORDER BY created_at, id
+```
+
+可以考虑复合索引：
+
+```sql
+CREATE INDEX idx_run_events_run_created_id
+ON run_events (run_id, created_at, id);
+```
+
+如果查询需要租户过滤，也要结合实际查询计划设计索引。
+
+优化重点：
+
+1. 避免全表扫描。
+2. 避免 N+1 查询。
+3. 批量获取工具调用和审批关联数据。
+4. 只查询需要的字段。
+5. 使用合理的分页大小。
+6. 通过 EXPLAIN ANALYZE 检查真实执行计划。
+
+索引不能盲目增加，需要结合实际查询模式和写入成本。
+
+#### 16.3.6 权限校验必须发生在服务端
+
+查询轨迹时，不能只根据 `run_id` 是否存在决定是否返回数据。
+
+必须校验：
+
+- 当前用户身份。
+- 当前租户。
+- Run 所属租户。
+- 当前用户对 Run 的访问权限。
+- 关联资源是否属于该 Run。
+
+尤其注意：
+
+不能先查询其他租户的完整轨迹，再依赖前端过滤。
+
+正确做法是在服务端查询条件和授权逻辑中落实租户隔离。
+
+#### 16.3.7 多数据源查询的一致性
+
+轨迹数据可能来自不同表，并且更新时间不同。
+
+例如：
+
+- Run 已经进入 recovering。
+- RunEvent 已经记录恢复事件。
+- ToolExecution 仍在执行。
+- 业务退款记录尚未更新为最终状态。
+
+因此，不能假设一次 API 查询中的所有记录都处于同一个业务时间点。
+
+设计时应明确：
+
+- 哪些字段是当前状态。
+- 哪些数据是历史事件。
+- 哪些数据可能异步更新。
+- 是否需要统一事务快照。
+- 前端如何处理后续刷新。
+
+不要通过人为拼接数据制造不存在的一致性。
+
+#### 16.3.8 本节工程原则
+
+1. 以 Run 为查询入口，按资源职责设计 API。
+2. 大规模事件必须分页。
+3. 持续追加的事件流优先考虑游标分页。
+4. 使用稳定排序键，例如 created_at + id。
+5. 通过复合索引优化常见查询。
+6. 使用批量查询避免 N+1。
+7. 服务端必须完成租户和资源权限校验。
+8. 明确不同数据源的更新时机和一致性边界。
+
+**最终理解：执行轨迹 API 的重点不是一次性把所有数据返回给前端，而是在正确的权限边界内，以稳定、高效、可扩展的方式持续提供执行过程数据。**
+
+### 16.4 前端执行轨迹时间线与交互设计
+
+#### 16.4.1 时间线的数据来源
+
+前端时间线不应该自行推断 Agent 的执行过程。
+
+主要数据来源：
+
+- RunEvent：执行过程事件。
+- AgentRun：当前执行状态。
+- ToolExecution：工具调用详情。
+- Approval：人工审批记录。
+- Checkpoint：必要的恢复快照元信息。
+
+前端负责将这些数据组织成用户可理解的执行轨迹。
+
+不能直接读取 LangGraph 内部 State 代替后端 API。
+
+#### 16.4.2 时间线的基本结构
+
+建议按照执行时间组织：
+
+1. Run 创建。
+2. Agent 开始执行。
+3. Graph Node 执行。
+4. 模型调用。
+5. Tool 调用。
+6. RAG 检索。
+7. 人工审批。
+8. Worker 恢复。
+9. 执行完成或失败。
+
+每个时间线节点可以包含：
+
+| 字段       | 用途           |
+| ---------- | -------------- |
+| event_id   | 事件唯一标识   |
+| event_type | 事件类型       |
+| created_at | 事件时间       |
+| status     | 事件状态       |
+| title      | 前端展示标题   |
+| summary    | 简要描述       |
+| metadata   | 必要的扩展信息 |
+
+前端应通过事件类型映射展示内容，而不是直接将后端内部字段原样展示给用户。
+
+#### 16.4.3 实时事件与历史事件合并
+
+这是时间线设计中的重点。
+
+页面通常同时存在两种数据来源：
+
+- 历史事件：通过 API 分页获取。
+- 实时事件：通过 SSE 接收。
+
+如果没有统一合并机制，就可能出现：
+
+- 同一个事件重复展示。
+- 历史事件和实时事件顺序不一致。
+- 分页过程中遗漏事件。
+- SSE 重连后重复收到事件。
+
+建议建立统一的事件合并逻辑：
+
+1. 使用 event_id 作为唯一去重标识。
+2. 历史事件和 SSE 事件进入同一个事件集合。
+3. 按稳定排序规则排列。
+4. 根据分页游标管理历史数据加载边界。
+5. SSE 重连后允许重复事件到达，但不能重复展示。
+
+伪代码：
+
+```typescript
+function mergeEvents(
+  current: RunEvent[],
+  incoming: RunEvent[],
+): RunEvent[] {
+  const eventMap = new Map(
+    current.map(event => [event.id, event]),
+  );
+
+  for (const event of incoming) {
+    eventMap.set(event.id, event);
+  }
+
+  return [...eventMap.values()].sort(
+    (a, b) =>
+      a.created_at.localeCompare(b.created_at) ||
+      a.id.localeCompare(b.id),
+  );
+}
+```
+
+注意：这里的排序字段必须与后端游标分页的排序规则一致。
+
+#### 16.4.4 事件状态与 Run 状态分离
+
+时间线事件状态与 Run 当前状态不是同一个概念。
+
+例如：
+
+- Run 当前状态：recovering。
+- 历史事件：tool.failed。
+- 最新事件：run.recovering。
+
+前端应该分别维护：
+
+**Run 当前状态**
+
+用于展示整个执行实例当前处于什么阶段。
+
+**Event 历史记录**
+
+用于展示过去发生了哪些事情。
+
+不能简单使用最新一条事件覆盖 Run 状态，也不能通过事件数量推断 Run 是否完成。
+
+#### 16.4.5 详情按需加载
+
+工具调用和模型调用可能包含大量数据。
+
+例如：
+
+- 工具输入参数。
+- 工具输出结果。
+- 模型请求元信息。
+- 错误堆栈。
+- RAG 检索结果。
+
+如果页面初始化时全部加载，会造成不必要的网络请求和前端内存开销。
+
+推荐：
+
+1. 默认展示简要信息。
+2. 用户展开节点时再请求详细信息。
+3. 对已加载详情进行合理缓存。
+4. 收起详情时不必立即销毁缓存。
+5. 敏感数据必须由服务端进行权限校验和脱敏。
+
+前端隐藏敏感字段不等于数据安全。
+
+#### 16.4.6 大规模时间线的性能优化
+
+当 RunEvent 数量达到数千甚至数万时，需要考虑：
+
+- 游标分页。
+- 虚拟列表。
+- 按需加载详情。
+- 事件合并去重。
+- 避免每次事件到达都重新渲染全部节点。
+- 使用稳定的 React key。
+- 对不必要的派生计算进行缓存。
+
+尤其注意：
+
+SSE 每产生一条事件，不应该导致整个时间线所有节点重新执行复杂渲染。
+
+#### 16.4.7 时间线异常状态处理
+
+前端至少需要考虑：
+
+| 场景             | 处理方式                       |
+| ---------------- | ------------------------------ |
+| 历史数据加载失败 | 展示错误及重试入口             |
+| SSE 断开         | 展示连接状态，按可靠性策略重连 |
+| 重复事件         | 根据 event_id 去重             |
+| 事件乱序         | 按统一排序规则合并             |
+| Run 已结束       | 停止不必要的实时订阅           |
+| 详情加载失败     | 单独展示详情错误               |
+| 权限不足         | 展示无权限状态，不泄露数据     |
+
+#### 16.4.8 本节工程原则
+
+1. 时间线数据以服务端持久化事件为准。
+2. 历史事件和实时事件使用统一的数据模型。
+3. 使用唯一事件 ID 去重。
+4. 历史分页与 SSE 必须有明确的合并边界。
+5. 事件排序规则必须与后端分页规则一致。
+6. Run 当前状态与历史事件分开管理。
+7. 大型详情按需加载。
+8. 敏感信息必须由服务端授权和脱敏。
+9. 大规模事件需要分页和虚拟列表等性能优化。
+
+**最终理解：前端时间线不是简单地把 SSE 消息追加到数组，而是一个需要处理历史分页、实时合并、去重、排序、状态同步和性能优化的事件视图系统。**
+
+### 16.5 执行轨迹的实时更新与 SSE 可靠性
+
+#### 16.5.1 SSE 在执行轨迹中的作用
+
+Agent Run 可能持续运行几十秒甚至数分钟。
+
+如果前端只通过普通 HTTP 轮询查询状态，会产生：
+
+- 不必要的重复请求。
+- 状态更新延迟。
+- 服务端额外负载。
+- 用户无法及时看到执行过程。
+
+SSE（Server-Sent Events）可以让服务端主动向浏览器推送事件。
+
+在 Trace Console 中，SSE 主要负责：
+
+- 推送 Run 状态变化。
+- 推送 Graph 步骤事件。
+- 推送工具调用事件。
+- 推送审批和恢复事件。
+- 推送执行完成或失败事件。
+
+注意：
+
+SSE 是实时传输通道，不是事件持久化系统。
+
+#### 16.5.2 事件持久化与实时推送必须分离
+
+正确的数据流：
+
+1. Agent 执行产生事件。
+2. 后端将事件持久化到 RunEvent。
+3. 服务端通过 SSE 推送事件。
+4. 前端接收并展示事件。
+
+核心关系：
+
+- RunEvent 负责保存事件事实。
+- SSE 负责实时传输事件。
+- 前端负责事件展示与合并。
+
+不能只依赖 SSE 发送消息。
+
+如果服务端推送成功，但客户端网络中断，客户端可能没有真正收到事件。
+
+因此必须支持从持久化事件中补拉缺失数据。
+
+#### 16.5.3 SSE 断线重连与事件补偿
+
+假设：
+
+1. 前端已经收到 event_100。
+2. 网络断开。
+3. 后端继续产生 event_101、event_102、event_103。
+4. 前端重新连接。
+
+如果只接收重连之后的新事件，就可能遗漏断线期间的事件。
+
+正确做法：
+
+1. 前端记录最后处理的事件游标。
+2. SSE 重连时携带最后处理位置。
+3. 服务端从持久化事件中恢复后续事件。
+4. 前端继续接收实时事件。
+5. 通过事件 ID 去重。
+
+可以利用 SSE 协议的 `id` 和 `Last-Event-ID` 机制传递恢复位置。
+
+但要注意：浏览器原生 EventSource 的重连机制不等于服务端已经实现了可靠补偿。
+
+服务端必须真正支持根据事件 ID 查询持久化事件。
+
+#### 16.5.4 事件至少一次投递与幂等消费
+
+在分布式系统中，可靠事件传输通常需要接受重复投递的可能性。
+
+例如：
+
+- 服务端发送 event_101。
+- 客户端已经处理。
+- 网络在确认信息返回前断开。
+- 重连后服务端再次发送 event_101。
+
+因此前端不能假设每个事件只到达一次。
+
+推荐使用事件唯一 ID 去重：
+
+```typescript
+function appendEvent(
+  events: RunEvent[],
+  incoming: RunEvent,
+): RunEvent[] {
+  if (events.some(event => event.id === incoming.id)) {
+    return events;
+  }
+
+  return [...events, incoming];
+}
+```
+
+生产环境应使用 Map 或 Set 等结构优化查重效率。
+
+核心原则：
+
+**传输允许重复，消费必须幂等。**
+
+#### 16.5.5 历史补拉与实时订阅的初始化竞态
+
+这是 SSE 可靠性中非常容易遗漏的问题。
+
+错误流程：
+
+1. 先请求历史事件。
+2. 等待历史请求完成。
+3. 再建立 SSE 连接。
+
+问题：
+
+历史请求与 SSE 建立之间可能产生新事件，导致遗漏。
+
+更可靠的流程：
+
+1. 建立实时订阅。
+2. 确定订阅起点或事件游标。
+3. 从持久化事件中补拉历史缺口。
+4. 将历史事件与实时事件统一合并。
+5. 根据事件 ID 去重。
+6. 按稳定排序规则展示。
+
+需要注意：
+
+建立 SSE 连接和确定补拉游标必须有明确的服务端协议，不能只靠前端猜测时间戳。
+
+#### 16.5.6 SSE 连接的资源生命周期
+
+SSE 连接属于需要主动释放的资源。
+
+React 页面中需要考虑：
+
+- 组件挂载时建立连接。
+- Run ID 变化时关闭旧连接并建立新连接。
+- 组件卸载时关闭连接。
+- Run 进入终态时停止不必要的订阅。
+- 网络断开时按策略重连。
+- 页面切换时避免重复建立连接。
+
+例如：
+
+```typescript
+useEffect(() => {
+  const source = new EventSource(url);
+
+  source.onmessage = handleMessage;
+
+  return () => {
+    source.close();
+  };
+}, [runId]);
+```
+
+重点不是 EventSource API 本身，而是确保连接的创建与释放具有明确的生命周期。
+
+#### 16.5.7 重连退避策略
+
+网络故障时不能无限高频重连。
+
+推荐采用指数退避：
+
+[
+delay_n = \min(base \times 2^n,\ maxDelay)
+]
+
+例如：
+
+- 第一次：1 秒。
+- 第二次：2 秒。
+- 第三次：4 秒。
+- 第四次：8 秒。
+- 达到最大延迟后不再继续增长。
+
+实际生产环境可以加入随机抖动（Jitter），避免大量客户端同时重连造成流量尖峰。
+
+成功恢复连接后，应根据策略重置退避计数。
+
+#### 16.5.8 终态与连接收敛
+
+Run 进入以下终态时：
+
+- completed
+- failed
+- cancelled
+
+前端应停止不必要的实时订阅。
+
+但不能简单地认为收到终态事件就意味着所有历史事件都已经加载完成。
+
+仍需考虑：
+
+- 最终事件是否完整。
+- 是否存在未补拉的历史事件。
+- 是否需要执行一次最终历史同步。
+- 是否需要刷新 Run 概览。
+
+完成最终同步后，再释放相关连接资源。
+
+#### 16.5.9 本节工程原则
+
+1. RunEvent 负责持久化，SSE 负责实时传输。
+2. SSE 断线必须能够从持久化事件中补拉。
+3. 事件消费必须幂等，不能依赖恰好一次投递。
+4. 使用事件 ID 和游标管理恢复位置。
+5. 历史补拉与实时订阅必须处理初始化竞态。
+6. 使用指数退避和随机抖动控制重连压力。
+7. React 组件必须正确管理 EventSource 生命周期。
+8. Run 进入终态后应完成必要同步并释放连接。
+
+**最终理解：SSE 只解决实时传输，真正的可靠性来自事件持久化、游标补偿、幂等消费和完整的连接生命周期管理。**
+
+### 16.6 执行轨迹的安全、脱敏与权限控制
+
+#### 16.6.1 为什么执行轨迹是敏感数据
+
+Trace Console 展示的不只是执行状态，还可能包含：
+
+- 用户输入。
+- 模型 Prompt。
+- 模型原始输出。
+- Tool 输入参数。
+- Tool 输出结果。
+- 订单、退款、换货信息。
+- RAG 检索内容。
+- 异常堆栈。
+- Checkpoint 元信息。
+
+这些数据可能包含：
+
+- 手机号、姓名、地址等个人信息。
+- API Key、Token 等凭证。
+- 内部系统提示词。
+- 企业业务数据。
+- 未公开的业务决策信息。
+
+因此，执行轨迹不能被当作普通日志直接开放给所有用户。
+
+#### 16.6.2 后端脱敏优先于前端隐藏
+
+错误做法：
+
+```typescript
+// 后端返回完整敏感数据
+// 前端仅通过 CSS 隐藏
+<div style={{ display: "none" }}>
+  {phone}
+</div>
+```
+
+问题：
+
+敏感数据已经通过网络返回浏览器，用户仍然可以通过开发者工具、网络请求或 JavaScript 获取。
+
+正确做法：
+
+1. 后端识别敏感字段。
+2. 根据访问权限判断是否允许展示。
+3. 在服务端执行脱敏或字段裁剪。
+4. 只向前端返回允许访问的数据。
+
+例如：
+
+```json
+{
+  "phone": "138****1234",
+  "refund_amount": 30,
+  "customer_address": "[REDACTED]"
+}
+```
+
+注意：脱敏规则应根据字段类型和业务要求制定，不能只依赖固定字符串替换。
+
+#### 16.6.3 不同资源需要独立权限控制
+
+用户拥有 Run 查看权限，不代表自动拥有全部关联资源的访问权限。
+
+例如：
+
+| 资源             | 可能需要的权限        |
+| ---------------- | --------------------- |
+| Run 概览         | agent:run:read        |
+| 执行事件         | agent:trace:read      |
+| 工具输入输出     | agent:tool:detail     |
+| 模型原始输入输出 | agent:model:detail    |
+| 审批记录         | agent:approval:read   |
+| Checkpoint 详情  | agent:checkpoint:read |
+| 审计记录         | agent:audit:read      |
+
+以上是权限设计示例，实际权限名称应服从项目现有 RBAC 体系。
+
+尤其需要区分：
+
+- 查看执行状态。
+- 查看工具参数。
+- 查看模型原始内容。
+- 执行恢复、重试、取消等控制操作。
+
+查看权限和操作权限不能混为一谈。
+
+#### 16.6.4 多租户隔离必须在服务端落实
+
+多租户系统不能只依赖 UUID 不可猜测性。
+
+错误做法：
+
+```python
+run = await session.get(AgentRun, run_id)
+
+if run:
+    return run
+```
+
+问题：
+
+没有验证当前用户是否属于 Run 所属租户。
+
+正确设计需要校验：
+
+1. 当前用户身份。
+2. 当前用户所属租户。
+3. Run 所属租户。
+4. 用户是否有对应资源权限。
+5. 关联资源是否属于当前 Run。
+
+查询时应尽可能将租户条件直接放入数据库查询中。
+
+例如：
+
+```sql
+SELECT *
+FROM agent_runs
+WHERE id = :run_id
+  AND tenant_id = :tenant_id;
+```
+
+关联查询也必须保持租户约束，不能先查询其他租户数据，再交给前端过滤。
+
+#### 16.6.5 模型输入输出与异常信息的特殊风险
+
+模型输入输出和异常堆栈尤其容易泄露内部信息。
+
+例如：
+
+- 系统 Prompt。
+- 用户隐私数据。
+- 内部 API 地址。
+- 数据库连接信息。
+- Token。
+- 内部服务调用参数。
+
+因此应遵循：
+
+1. 默认不向普通用户展示完整原始内容。
+2. 高敏感字段进行服务端脱敏。
+3. 原始内容访问需要额外权限。
+4. 错误响应避免返回内部堆栈。
+5. 凭证不能写入普通执行事件。
+6. 生产环境限制敏感内容的日志保留和访问范围。
+
+#### 16.6.6 审计记录与执行事件分离
+
+RunEvent 主要记录 Agent 执行过程。
+
+审计记录主要记录谁在什么时候进行了什么操作。
+
+例如：
+
+| 维度     | RunEvent         | Audit Log          |
+| -------- | ---------------- | ------------------ |
+| 关注点   | Agent 执行过程   | 人员和系统操作     |
+| 主要主体 | Run、Graph、Tool | 操作者、服务账号   |
+| 典型事件 | tool.started     | 用户批准退款       |
+| 用途     | 执行追踪         | 安全审计和责任追溯 |
+
+审批操作、查看敏感信息、执行重试、取消 Run 等操作，可以根据审计要求产生独立审计记录。
+
+审计记录应具备：
+
+- 操作者身份。
+- 操作时间。
+- 操作类型。
+- 目标资源。
+- 操作结果。
+- 必要的关联 ID。
+
+审计记录不能允许普通用户随意修改或删除。
+
+#### 16.6.7 敏感数据的保留与清理
+
+执行轨迹可能长期积累大量敏感数据。
+
+需要明确：
+
+- 不同事件的保留期限。
+- 原始模型输入输出的保留期限。
+- 敏感字段是否需要加密。
+- 审计数据的保留要求。
+- 数据删除与归档策略。
+- 备份数据的清理周期。
+
+不能简单地因为事件属于历史数据，就认为可以永久保存。
+
+同时，清理策略必须避免破坏正在执行、等待审批或需要恢复的 Run 所依赖的数据。
+
+#### 16.6.8 本节工程原则
+
+1. 执行轨迹属于敏感数据，必须实施访问控制。
+2. 脱敏必须优先在服务端完成。
+3. Run 查看权限不等于所有关联资源的查看权限。
+4. 查看权限与执行控制权限必须分离。
+5. 多租户隔离必须落实到服务端查询和关联查询。
+6. 模型输入输出和异常堆栈需要特殊保护。
+7. 审计记录与执行事件保持职责分离。
+8. 敏感数据必须具备明确的保留、归档和清理策略。
+
+**最终理解：Trace Console 不只是一个调试页面，它也是企业内部敏感数据的访问入口，因此必须同时具备租户隔离、细粒度授权、服务端脱敏和审计能力。**16.7 执行轨迹的故障诊断与性能分析
+
+#### 16.7.1 Trace 是故障诊断的事实依据
+
+Run 最终状态只能说明执行结果，不能解释问题发生在哪里。
+
+例如：
+
+- Run Failed：只能知道执行失败。
+- 某个 ToolExecution Failed：可以定位具体工具调用。
+- 某段 RunEvent 长时间没有后续事件：可能存在等待、阻塞或 Worker 异常。
+- Checkpoint 恢复后继续执行：可以分析恢复前后的执行过程。
+
+Trace Console 应当将 RunEvent、ToolExecution、模型调用记录、Checkpoint 和 Approval 等数据关联起来，形成完整的诊断视图。
+
+#### 16.7.2 将 Run 总耗时拆分为不同阶段
+
+不能简单地把 Run 总耗时全部归因于模型调用。
+
+需要区分：
+
+| 耗时类型     | 典型原因                                |
+| ------------ | --------------------------------------- |
+| 模型调用耗时 | 模型服务响应、Token 数量、模型排队      |
+| 工具执行耗时 | 外部 API、数据库、业务逻辑              |
+| 队列等待耗时 | Worker 资源不足、任务积压               |
+| 步骤间等待   | 审批等待、调度等待、异步依赖            |
+| 恢复等待     | Worker 崩溃、租约过期检测、恢复任务调度 |
+
+例如：
+
+Run 总耗时 18 秒：
+
+- 模型调用：2 秒
+- 工具执行：3 秒
+- 步骤间等待：13 秒
+
+此时优化模型推理速度并不能解决主要问题，应优先调查等待阶段。
+
+#### 16.7.3 利用时间线定位异常步骤
+
+诊断过程：
+
+1. 找到 Run 的整体执行区间。
+2. 按 Attempt 查看执行轮次。
+3. 定位耗时异常的步骤。
+4. 关联对应的模型调用或 ToolExecution。
+5. 查看错误、重试、等待及恢复记录。
+6. 判断问题属于模型、工具、调度还是业务流程。
+
+注意：
+
+- 时间线中的事件顺序不一定代表完整的因果关系。
+- 异步任务需要结合关联 ID 和执行阶段分析。
+- Worker 接管可能产生等待，但不代表 Checkpoint 一定损坏。
+- 重复事件不能直接认定为重复执行，应结合事件 ID 和执行记录判断。
+
+#### 16.7.4 使用分位数分析性能
+
+平均耗时容易掩盖长尾请求。
+
+常用指标：
+
+| 指标    | 含义                   |
+| ------- | ---------------------- |
+| p50     | 50% 请求耗时不超过该值 |
+| p95     | 95% 请求耗时不超过该值 |
+| p99     | 99% 请求耗时不超过该值 |
+| Average | 所有请求的平均耗时     |
+
+例如：
+
+- p50 = 300ms
+- p95 = 2s
+- p99 = 8s
+
+说明大多数请求较快，但仍有少量请求存在明显的长尾延迟。
+
+因此，性能分析不能只看平均值，也不能只看 p50。
+
+#### 16.7.5 区分错误类型与故障原因
+
+应当对错误进行分类：
+
+- 模型服务错误：超时、限流、服务不可用。
+- 工具执行错误：外部 API 失败、业务校验失败。
+- 调度错误：队列积压、Worker 不可用。
+- 恢复错误：Checkpoint 不匹配、恢复任务竞争、租约失效。
+- 权限错误：租户隔离、资源授权失败。
+- 数据错误：业务记录不存在、状态不一致。
+
+错误分类应当保留原始错误上下文，同时提供统一的错误类型，方便统计与排查。
+
+#### 16.7.6 性能优化必须基于证据
+
+常见错误优化方式：
+
+- 模型调用慢就盲目更换模型。
+- 工具调用慢就盲目并行执行。
+- 请求失败就无条件重试。
+- Worker 等待就盲目增加并发。
+- Trace 数据太多就删除诊断事件。
+
+正确流程：
+
+1. 通过 Trace 确认瓶颈。
+2. 分析具体耗时阶段。
+3. 判断瓶颈属于计算、网络、数据库还是调度。
+4. 评估并发、重试、缓存等优化是否会影响业务正确性。
+5. 通过优化前后的 p50、p95、p99 和错误率验证效果。
+
+#### 16.7.7 敏感数据与诊断信息的平衡
+
+Trace 需要足够的信息用于排查问题，但不能因此无限制暴露业务数据。
+
+建议：
+
+- 保留错误类型、错误码、执行阶段和关联 ID。
+- 对模型输入输出、工具参数和业务字段进行脱敏。
+- 不在普通日志中输出 API Key、系统 Prompt 和个人敏感信息。
+- 通过权限控制限制详细诊断信息的访问。
+- 保留必要的审计记录，避免诊断数据被随意修改。
+
+**核心原则：Trace 的价值不仅是记录发生了什么，更是帮助我们判断为什么发生，以及应该在哪里优化。**
+
+### 16.8 执行轨迹控制台的端到端验收
+
+#### 16.8.1 验收目标
+
+Trace Console 的验收不只是检查页面是否正常渲染，而是验证整个执行轨迹链路：
+
+- Run 执行过程能够完整记录。
+- RunEvent 能够正确持久化和查询。
+- ToolExecution、Approval、Checkpoint 能够正确关联。
+- 历史 API 与 SSE 实时事件能够正确合并。
+- 前端能够正确展示状态、顺序和异常。
+- 多租户权限与敏感数据保护有效。
+
+#### 16.8.2 事件完整性验收
+
+需要验证：
+
+1. Run 创建后产生正确的生命周期事件。
+2. Agent 步骤执行后产生对应事件。
+3. 模型调用和工具调用能够关联到正确的 Run。
+4. 工具失败能够记录失败信息。
+5. 审批等待、批准、拒绝能够产生正确的过程记录。
+6. Run 终态事件能够正确持久化。
+
+关键原则：
+
+**业务执行成功不代表 Trace 一定完整。**
+
+必须独立验证事件是否真实产生、持久化并能够查询。
+
+#### 16.8.3 历史 API 与 SSE 一致性验收
+
+历史查询和实时订阅可能出现：
+
+- 重复事件。
+- 事件乱序。
+- 初始化期间事件遗漏。
+- SSE 断线后的事件缺口。
+- 重连后重复投递。
+
+验收重点：
+
+- 使用稳定的 event_id 去重。
+- 按协议规定的稳定顺序展示。
+- 断线后能够从有效游标恢复。
+- 历史补拉与实时事件合并后不遗漏。
+- Run 终态后能够完成最终同步。
+
+不能只验证 SSE 收到消息，还需要对比最终展示结果与持久化事件集合。
+
+#### 16.8.4 关联数据一致性验收
+
+重点检查：
+
+| 数据          | 验收内容                          |
+| ------------- | --------------------------------- |
+| AgentRun      | 状态、开始时间、结束时间          |
+| RunEvent      | 事件类型、顺序、关联 ID           |
+| ToolExecution | 工具名称、执行状态、调用关联      |
+| Approval      | 审批状态、审批人与对应 Run        |
+| Checkpoint    | Thread、Checkpoint 与执行轮次关联 |
+
+不要求不同数据源在每一瞬间完全同步，但必须定义最终一致性预期，不能出现永久缺失或错误关联。
+
+#### 16.8.5 故障场景验收
+
+至少覆盖：
+
+- Run 正常成功。
+- Run 执行失败。
+- 模型调用超时。
+- 工具调用失败。
+- 人工审批等待与处理。
+- Worker 崩溃及恢复接管。
+- SSE 断线与重连。
+- 重复事件与乱序事件。
+- 未授权访问其他租户 Run。
+- 敏感信息脱敏。
+
+验收应验证异常情况下的真实数据和最终展示，而不只是模拟前端状态。
+
+#### 16.8.6 权限与安全验收
+
+安全验收必须在服务端完成。
+
+重点测试：
+
+- 修改 run_id 无法越权访问其他租户数据。
+- 直接请求详情 API 也必须经过授权。
+- 工具参数和模型输入输出遵守脱敏规则。
+- Checkpoint 和审计信息不能因为拥有普通 Run 查看权限就自动开放。
+- 重试、恢复、取消等控制操作必须单独授权。
+
+前端隐藏按钮不构成权限保护。
+
+#### 16.8.7 前后端端到端验收
+
+推荐分为四个层次：
+
+1. **后端集成测试**：验证真实执行、事件持久化、关联查询和权限。
+2. **SSE 测试**：验证实时推送、断线恢复、重复投递和终态处理。
+3. **前端测试**：验证时间线渲染、事件合并、状态更新和异常展示。
+4. **端到端测试**：从真实创建 Run 开始，验证执行结果与完整轨迹。
+
+验收报告应包含：
+
+- 新增和修改文件清单。
+- 覆盖的业务场景。
+- 测试数量与通过情况。
+- 后端全量测试结果。
+- 前端测试、类型检查和构建结果。
+- 未解决问题及风险。
+- 是否允许提交和推送。
+
+#### 16.8.8 最终验收原则
+
+Trace Console 的最终验收应当满足：
+
+**真实执行、完整事件、正确关联、可靠实时更新、权限隔离、可诊断、可回归。**
+
+页面展示正常只是基础，整个执行链路的数据正确性才是最终验收标准。
